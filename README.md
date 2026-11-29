@@ -1,120 +1,69 @@
-# OSINT
+# osint
 
-OSINT is an AWS CDK project that deploys an invite-only, Cognito-protected domain monitoring app.
+Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per source into S3. Everything runs in us-east-2.
 
-Users sign in with Cognito, manage watchlist domains, and receive digest emails when matching OSINT feeds are found.
+## How it works
 
-## What You Get
+1. The `list` Lambda runs at the top of every hour. It reads the `source` table and puts one SQS message on the `osint-download` queue for each feed that should run.
+2. The `download` Lambda picks up each message, fetches the feed, keeps the lines it understands, and uploads `<fname>.csv` to the root of the right bucket.
+3. Files in both buckets are deleted after 1 day, so old indicators age out on their own.
 
-- Secure web app at `https://osint.4n6ir.com`
-- Cognito hosted login with OAuth code flow
-- Watchlist management for domain monitoring
-- Feed ingestion, normalization, compilation, and SQLite search
-- Digest alerts delivered by email
+## Stacks
 
-## Quick Start
+| Stack | What's in it |
+| --- | --- |
+| `OsintStack` | GitHub Actions OIDC role used for deployments |
+| `OsintS3` | `osint-domains-<region>-<account>` and `osint-addresses-<region>-<account>` buckets, no versioning, 1 day expiration |
+| `OsintDb` | `source` DynamoDB table |
+| `OsintList` | `list` Lambda, hourly schedule, `osint-download` queue and `osint-download-dlq` |
+| `OsintDownload` | `download` Lambda, triggered by the queue one message at a time |
 
-### Prerequisites
+Both Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime, so there are no layers.
 
-- Linux or macOS shell environment
-- Python 3.11+ (Lambda target is Python 3.13)
-- Node.js and AWS CDK CLI (`cdk`)
-- AWS credentials with permission to bootstrap and deploy
+## Adding a source
 
-### Install
+Each feed is one item in the `source` table:
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-npm install -g aws-cdk
+| Field | Example | Notes |
+| --- | --- | --- |
+| `pk` | `DL#` | Always `DL#` |
+| `sk` | `DL#feedwalla` | `DL#` + `fname` |
+| `id` | `1` | Number, starts at 1. Written into every output line |
+| `fname` | `feedwalla` | Output file is `<fname>.csv` |
+| `link` | `https://api.github.com/repos/jblukach/feedwalla/releases/latest` | Where to download from |
+| `attrib` | `https://github.com/jblukach/feedwalla` | Credit for the source |
+| `kind` | `ip` or `dns` | `ip` goes to the addresses bucket, `dns` to domains |
+| `run` | `yes`, `no`, or `YYYY-MM-DD` | See below |
+
+If `link` is a GitHub `releases/latest` API URL, the Lambda looks up the release and downloads the first asset attached to it.
+
+## The run field
+
+- `yes`: download every hour.
+- `no`: never download. Use this to turn a source off.
+- `YYYY-MM-DD`: the last download failed on that day. The source is skipped for the rest of that day (UTC) and tried again the next day. Once a download works, `run` is set back to `yes`.
+
+## Output format
+
+Lines starting with `#` and blank lines are skipped. Everything else becomes one line:
+
+```
+<address>,<type>,<id>
 ```
 
-### Configure
+`type` is `4` for IPv4, `6` for IPv6, and `0` for a domain. For example:
 
-Most deployment settings live in `config.py`. Before deploying to a new environment, review the domain, region, qualifier, package bucket, and Cognito/email defaults.
-
-### Deploy
-
-```bash
-export CDK_DEFAULT_ACCOUNT=<aws-account-id>
-export CDK_DEFAULT_REGION=us-east-2
-
-cdk bootstrap aws://$CDK_DEFAULT_ACCOUNT/us-east-1 --qualifier lukach
-cdk bootstrap aws://$CDK_DEFAULT_ACCOUNT/us-east-2 --qualifier lukach
-cdk bootstrap aws://$CDK_DEFAULT_ACCOUNT/us-west-2 --qualifier lukach
-
-cdk synth
-cdk deploy --all
+```
+1.193.63.163,4,1
+2001:db8::1,6,1
+example.com,0,2
 ```
 
-To remove the stacks:
+## Logs
 
-```bash
-cdk destroy --all
-```
+Search the `download` Lambda's CloudWatch logs for:
 
-### Test
+- `FORMAT`: a line from the feed didn't fit the format and was left out. The `sk` that follows tells you which source's parser needs work.
+- `Download Failed`: the feed couldn't be fetched. This is logged at ERROR level and the source is paused for the day.
 
-```bash
-python -m unittest discover -s tests -p "test_*.py"
-```
-
-## Project Layout
-
-- `app.py`: CDK app entry point.
-- `config.py`: Shared deployment configuration.
-- `osint/`: CDK stack definitions.
-- `domains/`: Source-specific feed handlers.
-- `action/`, `auth/`, `compile/`, `create/`, `daily/`, `digest/`, `download/`, `home/`, `insert/`, `root/`, `search/`, `sqlite/`, `tld/`, `unzip/`, `ses_email/`: Runtime Lambda code.
-- `tests/`: Unit and integration tests.
-
-## Stack Overview
-
-- `OsintDns`: Route53 hosted zone and ACM/DNS setup.
-- `OsintLayers`: Shared Lambda layers.
-- `OsintIdp`: Cognito auth and login flow.
-- `OsintHome`: Authenticated home UI.
-- `OsintApi`: HTTP API, custom domain, routes, authorizer.
-- `OsintDb`: DynamoDB tables.
-- `OsintS3`: S3 buckets, SQS queues, and notifications.
-- `OsintDownload`, `OsintUnzip`, `OsintCompile`, `OsintSqlite`, `OsintInsert`, `OsintSearch`, `OsintCreate`, `OsintDaily`, `OsintDigest`, `OsintTld`: Feed collection, processing, search, and digest pipelines.
-- `OsintOidc`: GitHub OIDC federation for CI/CD.
-
-## Supported Feeds
-
-The project currently ingests these sources:
-
-- c2intelfeeds, certpl, disposableemails, inversiondnsbl, oisd, openphish, phishingarmy, phishtank, threatfox, threatview, ultimatehosts, urlhaus
-- 1hosts, hagezi, shadowwhisperer, stevenblack
-- `domainsmonitor` is subscription-based.
-- Some feeds may be retired over time.
-
-For implementation details, see the source handlers in `domains/` and the stack definitions in `osint/domains/`.
-
-## Domains
-
-This section is kept for attribution of the OSINT lists used by the project.
-
-| id | name | url |
-| :-: | :---- | :-- |
-| A | c2intelfeeds | [https://github.com/drb-ra/C2IntelFeeds](https://github.com/drb-ra/C2IntelFeeds) |
-| B | certpl | [https://cert.pl](https://cert.pl) |
-| C | disposableemails | [https://github.com/disposable-email-domains/disposable-email-domains](https://github.com/disposable-email-domains/disposable-email-domains) |
-| D | inversiondnsbl | [https://github.com/elliotwutingfeng/Inversion-DNSBL-Blocklists](https://github.com/elliotwutingfeng/Inversion-DNSBL-Blocklists) |
-| E | oisd | [https://oisd.nl](https://oisd.nl) |
-| F | openphish | [https://openphish.com](https://openphish.com) |
-| G | phishingarmy | [https://phishing.army](https://phishing.army) |
-| H | phishtank | [https://phishtank.com](https://phishtank.com) |
-| I | threatfox | [https://threatfox.abuse.ch](https://threatfox.abuse.ch) |
-| J | threatview | [https://threatview.io](https://threatview.io) |
-| K | ultimatehosts | [https://github.com/Ultimate-Hosts-Blacklist/Ultimate.Hosts.Blacklist](https://github.com/Ultimate-Hosts-Blacklist/Ultimate.Hosts.Blacklist) |
-| L | urlhaus | [https://urlhaus.abuse.ch](https://urlhaus.abuse.ch) |
-| M | domainsmonitor **$** | [https://domains-monitor.com](https://domains-monitor.com) |
-| N | 1hosts | [https://github.com/badmojr/1Hosts](https://github.com/badmojr/1Hosts) |
-| O | hagezi | [https://github.com/hagezi/dns-blocklists](https://github.com/hagezi/dns-blocklists) |
-| P | shadowwhisperer | [https://github.com/ShadowWhisperer/BlockLists](https://github.com/ShadowWhisperer/BlockLists) |
-| Q | stevenblack | [https://github.com/StevenBlack/hosts](https://github.com/StevenBlack/hosts) |
-
-**$** subscription  
-**+** retired feed
+Messages that fail for any other reason are retried by SQS, and after 3 tries they go to `osint-download-dlq`.

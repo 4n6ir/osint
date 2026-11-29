@@ -4,16 +4,13 @@ from aws_cdk import (
 )
 
 from constructs import Construct
-from config import Config
 
-class OsintOidc(Stack):
+class OsintStack(Stack):
 
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
         account = Stack.of(self).account
-
-    ### OIDC ###
 
         provider = _iam.OpenIdConnectProvider(
             self, 'provider',
@@ -28,7 +25,7 @@ class OsintOidc(Stack):
             assumed_by = _iam.WebIdentityPrincipal(provider.open_id_connect_provider_arn).with_conditions(
                 {
                     "StringLike": {
-                        "token.actions.githubusercontent.com:sub": f"repo:{Config.GITHUB_OWNER}/{Config.GITHUB_REPO}:*"
+                        "token.actions.githubusercontent.com:sub": "repo:jblukach/osint:*"
                     }
                 }
             )
@@ -139,6 +136,27 @@ class OsintOidc(Stack):
                 }
             )
         )
+
+        for region in ('us-east-1', 'us-west-2'):
+            github.add_to_policy(
+                _iam.PolicyStatement(
+                    actions=['kms:Decrypt'],
+                    resources=[
+                        f'arn:{self.partition}:kms:{region}:{account}:key/mrk-*'
+                    ],
+                    conditions={
+                        "StringEquals": {
+                            "kms:ViaService": f"cognito-idp.{region}.{self.url_suffix}"
+                        },
+                        "StringLike": {
+                            "kms:EncryptionContext:aws:cognito-idp:userpool-arn": [
+                                f'arn:{self.partition}:cognito-idp:{pool_region}:{account}:userpool/*'
+                                for pool_region in ('us-east-1', 'us-west-2')
+                            ]
+                        },
+                    },
+                )
+            )
 
         github.add_to_policy(
             _iam.PolicyStatement(
