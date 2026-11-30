@@ -45,7 +45,17 @@ If `link` is a GitHub `releases/latest` API URL, the Lambda looks up the release
 
 ## Output format
 
-Lines starting with `#` and blank lines are skipped. Everything else becomes one line:
+Lines starting with `#` and blank lines are skipped. There is no per-source parsing code. For `ip` feeds, each line is split on whitespace, `,`, `;`, `|`, and quotes, and the first single IP found is kept. CIDR ranges are skipped and logged as `FORMAT`. That one parser covers plain lists and CSV/TSV feeds where the address is in any column. A feed that lives at several URLs gets one item per URL, each with its own `fname`.
+
+For `dns` feeds, the same cleaner handles plain domains, hosts-file rows, wildcard
+prefixes (`*.example.com`), URL feeds, and CSV/TSV rows. It keeps the first valid
+domain in a row, extracts the hostname from URLs, lowercases it, strips trailing
+dots, and converts international names to ASCII (IDNA). IP literals and invalid
+names are rejected. Subdomains are preserved and duplicate domains within a feed
+are written only once. Blank lines, `#`/`!` comments, and inline `#` comments are
+ignored. Empty results fail instead of replacing an existing S3 file.
+
+Everything kept becomes one line:
 
 ```
 <address>,<type>,<id>
@@ -63,7 +73,7 @@ example.com,0,2
 
 Search the `download` Lambda's CloudWatch logs for:
 
-- `FORMAT`: a line from the feed didn't fit the format and was left out. The `sk` that follows tells you which source's parser needs work.
+- `FORMAT`: one line per source per run when lines didn't fit the format and were left out. It shows the `sk`, how many lines were skipped, and the first one, e.g. `FORMAT DL#firehol-level4 7762 skipped, first: 1.2.3.0/24`.
 - `Download Failed`: the feed couldn't be fetched. This is logged at ERROR level and the source is paused for the day.
 
 Messages that fail for any other reason are retried by SQS, and after 3 tries they go to `osint-download-dlq`.

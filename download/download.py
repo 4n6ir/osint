@@ -1,16 +1,72 @@
 import boto3
+import csv
 import datetime
 import ipaddress
 import json
 import logging
 import os
+import re
 import tempfile
 import urllib3
+from urllib.parse import urlsplit
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 http = urllib3.PoolManager()
+
+
+def parse_ip(line):
+    # First single IP found in a plain, CSV, TSV, or semicolon delimited line, CIDR ranges are skipped
+    for token in re.split(r'[\s,;|"\']+', line):
+        try:
+            network = ipaddress.ip_network(token, strict=False)
+        except ValueError:
+            continue
+        if network.num_addresses == 1:
+            return network.network_address
+        return None
+    return None
+
+
+def parse_dns(line):
+    for field in next(csv.reader([line])):
+        for token in re.split(r'[\s;]+', field):
+            if not token:
+                continue
+            is_url = '://' in token
+            if is_url:
+                try:
+                    url = urlsplit(token)
+                    if url.scheme.lower() not in ('http', 'https'):
+                        return None
+                    domain = url.hostname
+                except ValueError:
+                    return None
+                if not domain:
+                    return None
+            else:
+                domain = token.removeprefix('*.')
+            try:
+                domain = domain.rstrip('.').encode('idna').decode('ascii').lower()
+            except UnicodeError:
+                continue
+            try:
+                ipaddress.ip_address(domain)
+            except ValueError:
+                pass
+            else:
+                if is_url:
+                    return None
+                continue
+            if domain in ('localhost', 'localhost.localdomain') or len(domain) > 253:
+                continue
+            labels = domain.split('.')
+            if len(labels) < 2 or not re.fullmatch(r'[a-z][a-z0-9-]*', labels[-1]):
+                continue
+            if all(re.fullmatch(r'[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?', label) for label in labels):
+                return domain
+    return None
 
 
 def download(link, headers, fpath):
@@ -78,30 +134,45 @@ def handler(event, context):
                 continue
 
             count = 0
+            skipped = 0
+            example = None
+            seen = set()
 
             with open(dpath, 'r', encoding='utf-8', errors='replace') as src, open(fpath, 'w', encoding='utf-8') as dst:
                 for line in src:
-                    if line.startswith('#'):
+                    line = line.strip().lstrip('\ufeff')
+                    if line.startswith(('#', '!')):
                         continue
-                    line = line.strip()
+                    line = line.split('#', 1)[0].strip()
                     if not line:
                         continue
                     if item['kind'] == 'ip':
-                        try:
-                            address = ipaddress.ip_address(line)
-                        except ValueError:
-                            logger.warning(f'FORMAT {item["sk"]} {line}')
+                        address = parse_ip(line)
+                        if address is None:
+                            skipped += 1
+                            example = example or line
                             continue
                         dst.write(f'{address},{address.version},{item["id"]}\n')
                     else:
-                        domain = line.lower().rstrip('.')
-                        if '.' not in domain or any(c in domain for c in ' \t,/:'):
-                            logger.warning(f'FORMAT {item["sk"]} {line}')
+                        domain = parse_dns(line)
+                        if domain is None:
+                            skipped += 1
+                            example = example or line
                             continue
+                        if domain in seen:
+                            continue
+                        seen.add(domain)
                         dst.write(f'{domain},0,{item["id"]}\n')
                     count += 1
 
+            if skipped:
+                logger.warning(f'FORMAT {item["sk"]} {skipped} skipped, first: {example}')
+
             print(f'{count} Indicators: {fname}')
+
+            if count == 0:
+                logger.error(f'FORMAT {item["sk"]} no valid indicators; upload cancelled')
+                raise ValueError(f'No valid indicators: {item["sk"]}')
 
             s3.meta.client.upload_file(
                 fpath,
