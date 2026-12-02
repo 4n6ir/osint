@@ -17,9 +17,15 @@ class OsintLayer(Stack):
 
         today = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
 
-        use2bucket = _s3.Bucket.from_bucket_name(
-            self, 'use2',
-            bucket_name = 'packages-use2-lukach-io'
+        location = {
+            'us-east-1': 'use1',
+            'us-east-2': 'use2',
+            'us-west-2': 'usw2'
+        }[Stack.of(self).region]
+
+        bucket = _s3.Bucket.from_bucket_name(
+            self, location,
+            bucket_name = f'packages-{location}-lukach-io'
         )
 
         self.duckdb = _lambda.LayerVersion(
@@ -27,7 +33,7 @@ class OsintLayer(Stack):
             layer_version_name = 'duckdb',
             description = today + ' deployment',
             code = _lambda.Code.from_bucket(
-                bucket = use2bucket,
+                bucket = bucket,
                 key = 'duckdb.zip'
             ),
             compatible_architectures = [

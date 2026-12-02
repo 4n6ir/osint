@@ -13,6 +13,7 @@ from osint.osint_layer import OsintLayer
 from osint.osint_list import OsintList
 from osint.osint_s3 import OsintS3
 from osint.osint_stack import OsintStack
+from osint.osint_tld import OsintTld
 
 app = cdk.App()
 
@@ -50,11 +51,31 @@ list_stack = OsintList(
 )
 list_stack.add_stack_dependency(db_stack)
 
+tld_stack = OsintTld(
+    app, 'OsintTld',
+    env = env,
+    synthesizer = synthesizer
+)
+tld_stack.add_stack_dependency(db_stack)
+
 layer_stack = OsintLayer(
     app, 'OsintLayer',
     env = env,
     synthesizer = synthesizer
 )
+
+for stack_name, region in (
+    ('OsintLayerUse1', 'us-east-1'),
+    ('OsintLayerUsw2', 'us-west-2')
+):
+    OsintLayer(
+        app, stack_name,
+        env = cdk.Environment(
+            account = os.getenv('CDK_DEFAULT_ACCOUNT'),
+            region = region
+        ),
+        synthesizer = synthesizer
+    )
 
 download_stack = OsintDownload(
     app, 'OsintDownload',

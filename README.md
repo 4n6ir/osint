@@ -1,13 +1,13 @@
 # osint
 
-Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per source into S3. Everything runs in us-east-2.
+Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per source into S3. The pipeline runs in us-east-2; DuckDB layers are also published in us-east-1 and us-west-2.
 
 ## How it works
 
 1. The `list` Lambda runs at the top of every hour. It reads the `source` table and puts one SQS message on the `osint-download` queue for each feed that should run.
 2. The `download` Lambda picks up each message, fetches the feed, keeps the lines it understands, and uploads `<fname>.csv` to the root of the right bucket.
 3. Files in the addresses and domains buckets are deleted after 1 day, so old indicators age out on their own.
-4. The `build` Lambda runs at five minutes past each hour (UTC), builds the IP database from the address CSVs and IP sources, and uploads `ips/ips.duckdb` to the built bucket.
+4. The IP and DNS build Lambdas run at five minutes past each hour (UTC), build databases from the CSVs and sources, and upload `ips/ips.duckdb` and `dns/dns.duckdb` to the built bucket.
 
 ## Stacks
 
@@ -15,17 +15,25 @@ Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per 
 | --- | --- |
 | `OsintStack` | GitHub Actions OIDC role used for deployments |
 | `OsintS3` | `osint-domains-<region>-<account>` and `osint-addresses-<region>-<account>` buckets with 1 day expiration, plus `osint-built-<region>-<account>` without expiration; no versioning |
-| `OsintDb` | `source` DynamoDB table |
+| `OsintDb` | `source` and `tld` DynamoDB tables |
+| `OsintTld` | ARM TLD refresh Lambda; daily schedule `cron(0 0 ? * * *)` at midnight UTC |
 | `OsintList` | `list` Lambda, hourly schedule, `osint-download` queue and `osint-download-dlq` |
 | `OsintLayer` | DuckDB Python 3.14 ARM64 layer sourced from `s3://packages-use2-lukach-io/duckdb.zip` |
+| `OsintLayerUse1` | Same DuckDB layer in us-east-1, sourced from `s3://packages-use1-lukach-io/duckdb.zip` |
+| `OsintLayerUsw2` | Same DuckDB layer in us-west-2, sourced from `s3://packages-usw2-lukach-io/duckdb.zip` |
 | `OsintDownload` | `download` Lambda, triggered by the queue one message at a time |
-| `OsintBuild` | ARM `build` Lambda with the DuckDB layer; EventBridge schedule `cron(5 * ? * * *)` |
+| `OsintBuild` | Separate ARM IP and DNS build Lambdas with the DuckDB layer; EventBridge schedule `cron(5 * ? * * *)` |
 
 The Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime.
 The download Lambda has 1 GiB of memory to accommodate deduplication of large domain feeds.
 
-The DuckDB layer must be packaged for Python 3.14 on ARM64 and uploaded to
-`s3://packages-use2-lukach-io/duckdb.zip` before deploying `OsintLayer`.
+The DuckDB layer must be packaged for Python 3.14 on ARM64 and uploaded as
+`duckdb.zip` to each region's package bucket before deploying its layer stack.
+The buckets must be in their respective regions. Deploy the layers with
+`cdk deploy OsintLayer OsintLayerUse1 OsintLayerUsw2 --profile osint`.
+Each target region must be CDK-bootstrapped with the `lukach` qualifier.
+These stacks publish the supplied ZIP; they do not compile DuckDB or copy
+packages between buckets. The IP and DNS builders continue using the us-east-2 layer.
 
 ## IP database
 
@@ -85,6 +93,51 @@ Failed or delayed downloads can leave an older CSV in the build. The built
 bucket retains the last successful file when a build fails. For a query Lambda,
 download the S3 object to `/tmp` and cache it by object version or ETag rather
 than updating function code; refresh the cached copy when the object changes.
+
+## DNS database
+
+`dns/dns.duckdb` contains `dns(domain VARCHAR, id BIGINT)`,
+`source(id BIGINT, attrib VARCHAR)`, and the same single-row
+`metadata(last_updated VARCHAR)` table as the IP database.
+Full normalized domains and subdomains are retained. Duplicate `(domain, id)`
+pairs are removed, preserving attribution from different sources. Rows are
+sorted by domain and source ID, with DuckDB's automatic compression and zone
+maps rather than additional indexes or full-text search.
+
+The TLD refresh Lambda fetches IANA's current list from
+`https://data.iana.org/TLD/tlds-alpha-by-domain.txt` daily at midnight UTC using
+`urllib3`. After validating the response, it atomically replaces a single
+snapshot item in the `tld` DynamoDB table (`pk = sk = TLD#`), containing a
+`tlds` string set and `last_updated` timestamp. The hourly DNS builder reads
+that snapshot with a consistent read; it does not call IANA.
+The final dot-separated label must match a listed TLD, including punycode TLDs.
+Unknown TLDs are skipped and logged as `TLD` with counts per CSV. This validates
+the root-zone TLD, not domain registration, DNS resolution, or public suffixes
+such as `co.uk`. If the IANA request fails or its response is malformed, the
+refresh fails without replacing the previous snapshot. DNS builds continue
+using the last good list. If the table is uninitialized or cannot be read,
+the DNS build fails without replacing the last successful database.
+
+After first deploying `OsintDb` and `OsintTld`, invoke the TLD refresh Lambda
+once to initialize the snapshot before running the first DNS build. Subsequent
+refreshes run automatically at midnight UTC. These changes do not initialize
+the table as part of deployment.
+
+The DNS Lambda has its own 15-minute timeout, 10 GiB memory, 10 GiB temporary
+storage, and concurrency of one, so it does not share an invocation budget
+with the IP build. Both use the same cleanup and deadline protections.
+On 2026-12-02, a local build produced a 112,734,208-byte database with 9,623,429
+rows and 7,501,422 unique domains from approximately 247 MB of CSV input.
+It took 25.5 seconds with approximately 1.04 GiB peak process memory and rejected
+959 rows with unrecognized TLDs. These are local measurements, not Lambda results.
+
+Exact lookups return all attribution links:
+
+```sql
+SELECT DISTINCT dns.domain, source.attrib
+FROM dns JOIN source USING (id)
+WHERE dns.domain = 'example.com';
+```
 
 ## Adding a source
 

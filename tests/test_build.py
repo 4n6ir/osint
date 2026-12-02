@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import duckdb
 
 from build import build
+from tld import tld
 
 
 class BuildTests(unittest.TestCase):
@@ -113,6 +114,86 @@ class BuildTests(unittest.TestCase):
             build.handler({}, context)
         self.s3.upload_file.assert_not_called()
         self.assert_clean()
+
+    def test_dns_filters_tlds_deduplicates_and_keeps_attributions(self):
+        self.feeds = {
+            'one.csv': 'example.com,0,1\nexample.com,0,1\nmail.example.com,0,1\nbad.invalid,0,1\ncom,0,1\n',
+            'two.csv': 'example.com,0,2\nexample.xn--p1ai,0,2\n'
+        }
+        with patch.dict(os.environ, {'BUILD_KIND': 'dns', 'S3_DOMAINS_BUCKET': 'domains'}):
+            with patch.object(build, 'tlds', return_value={'com', 'xn--p1ai'}):
+                with self.assertLogs(level='WARNING') as logs:
+                    build.handler({}, None)
+        self.assertIn('rejected 2 rows', logs.output[0])
+        self.assertEqual(self.s3.upload_file.call_args.args[1:], ('built', 'dns/dns.duckdb'))
+        self.assert_clean()
+        with duckdb.connect(self.output, read_only=True) as db:
+            self.assertEqual(db.execute('SELECT domain, attrib FROM dns JOIN source USING (id) ORDER BY domain, attrib').fetchall(), [
+                ('example.com', 'first'), ('example.com', 'second'),
+                ('example.xn--p1ai', 'second'), ('mail.example.com', 'first')
+            ])
+            self.assertEqual(db.execute('SELECT count(*) FROM metadata').fetchone()[0], 1)
+
+    def test_tld_fetch_failure_prevents_publication(self):
+        with patch.dict(os.environ, {'BUILD_KIND': 'dns', 'S3_DOMAINS_BUCKET': 'domains'}):
+            with patch.object(build, 'tlds', side_effect=RuntimeError('IANA unavailable')):
+                with self.assertRaisesRegex(RuntimeError, 'IANA unavailable'):
+                    build.handler({}, None)
+        self.s3.upload_file.assert_not_called()
+        self.assert_clean()
+
+    def test_dns_all_invalid_tlds_does_not_publish(self):
+        self.feeds = {'one.csv': 'bad.invalid,0,1\n', 'two.csv': 'other.invalid,0,2\n'}
+        with patch.dict(os.environ, {'BUILD_KIND': 'dns', 'S3_DOMAINS_BUCKET': 'domains'}):
+            with patch.object(build, 'tlds', return_value={'com'}):
+                with self.assertLogs(level='WARNING'), self.assertRaisesRegex(ValueError, 'No dns indicators'):
+                    build.handler({}, None)
+        self.s3.upload_file.assert_not_called()
+        self.assert_clean()
+
+    def test_iana_response_validation(self):
+        cases = [
+            (200, b'# Version 20261202\nCOM\nXN--P1AI\n', {'com', 'xn--p1ai'}),
+            (503, b'Unavailable', None),
+            (200, b'<html>Error</html>', None),
+            (200, b'# Version 20261202\n', None),
+            (200, b'# Version 20261202\nCOM\nbad.label\n', None)
+        ]
+        for status, data, expected in cases:
+            with self.subTest(status=status, data=data):
+                with patch.object(tld.urllib3, 'PoolManager') as pool:
+                    pool.return_value.request.return_value = Mock(status=status, data=data)
+                    if expected is None:
+                        with self.assertRaises((RuntimeError, ValueError)):
+                            tld.fetch_tlds()
+                    else:
+                        self.assertEqual(tld.fetch_tlds(), expected)
+
+    def test_tld_refresh_atomically_writes_snapshot(self):
+        with patch.dict(os.environ, {'TLD_TABLE': 'tld'}):
+            with patch.object(tld, 'fetch_tlds', return_value={'com', 'org'}):
+                tld.handler({}, None)
+        item = self.table.put_item.call_args.kwargs['Item']
+        self.assertEqual(item['tlds'], {'com', 'org'})
+        self.assertEqual(item['pk'], 'TLD#')
+        self.assertEqual(item['sk'], 'TLD#')
+
+    def test_failed_refresh_does_not_write(self):
+        with patch.object(tld, 'fetch_tlds', side_effect=RuntimeError('IANA unavailable')):
+            with self.assertRaises(RuntimeError):
+                tld.handler({}, None)
+        self.table.put_item.assert_not_called()
+
+    def test_tlds_read_snapshot_or_fail_when_uninitialized(self):
+        with patch.dict(os.environ, {'TLD_TABLE': 'tld'}):
+            self.table.get_item.return_value = {'Item': {'tlds': {'com', 'org'}}}
+            self.assertEqual(build.tlds(), {'com', 'org'})
+            self.table.get_item.assert_called_with(
+                Key={'pk': 'TLD#', 'sk': 'TLD#'}, ConsistentRead=True
+            )
+            self.table.get_item.return_value = {}
+            with self.assertRaisesRegex(ValueError, 'not initialized'):
+                build.tlds()
 
 
 if __name__ == '__main__':

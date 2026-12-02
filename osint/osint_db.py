@@ -28,3 +28,12 @@ class OsintDb(Stack):
             ),
             removal_policy = RemovalPolicy.RETAIN
         )
+
+        _dynamodb.TableV2(
+            self, 'tld',
+            table_name = 'tld',
+            partition_key = _dynamodb.Attribute(name = 'pk', type = _dynamodb.AttributeType.STRING),
+            sort_key = _dynamodb.Attribute(name = 'sk', type = _dynamodb.AttributeType.STRING),
+            billing = _dynamodb.Billing.on_demand(),
+            removal_policy = RemovalPolicy.RETAIN
+        )
