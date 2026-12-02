@@ -53,7 +53,7 @@ class OsintDownload(Stack):
                 GITHUB_URL = 'https://github.com/jblukach/osint'
             ),
             timeout = Duration.minutes(15),
-            memory_size = 512
+            memory_size = 1024
         )
 
         _logs.LogGroup(

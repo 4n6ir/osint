@@ -7,6 +7,28 @@ from download import download
 
 
 class DownloadTests(unittest.TestCase):
+    def test_requested_feed_formats(self):
+        cases = (
+            ('fabriziosalmi', 'dns', '0----q.tumblr.com', '0----q.tumblr.com'),
+            ('threatcrush', 'ip', '66.249.72.138', '66.249.72.138'),
+            ('blessedrebus', 'ip', '181.26.64.144', '181.26.64.144'),
+            ('netapi ip', 'ip', '1.0.156.207', '1.0.156.207'),
+            ('netapi dns', 'dns', '1gogetrichrightnow.com', '1gogetrichrightnow.com'),
+            ('threatdefence ip', 'ip', '101.53.80.20', '101.53.80.20'),
+            ('threatdefence dns', 'dns', 'api.aliasrobotics.com', 'api.aliasrobotics.com'),
+            ('smetcz', 'dns', '0--j.com', '0--j.com'),
+            ('phishunt', 'dns', 'https://oilmarkgroup.com/Adobe.html', 'oilmarkgroup.com'),
+            ('ctiforecast ip', 'ip', '45.32.151.157', '45.32.151.157'),
+            ('ctiforecast dns', 'dns', 'teams-download.buzz', 'teams-download.buzz'),
+            ('offseq', 'ip', '1.34.114.213', '1.34.114.213'),
+            ('beesting', 'ip', '54.36.173.55', '54.36.173.55'),
+            ('bearbuilds', 'ip', '1.1.161.68', '1.1.161.68'),
+        )
+        for source, kind, line, expected in cases:
+            with self.subTest(source=source):
+                parser = download.parse_ip if kind == 'ip' else download.parse_dns
+                self.assertEqual(str(parser(line)), expected)
+
     def test_shared_dns_formats(self):
         cases = {
             'Example.COM.': 'example.com',

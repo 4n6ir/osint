@@ -19,6 +19,7 @@ Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per 
 | `OsintDownload` | `download` Lambda, triggered by the queue one message at a time |
 
 Both Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime, so there are no layers.
+The download Lambda has 1 GiB of memory to accommodate deduplication of large domain feeds.
 
 ## Adding a source
 
