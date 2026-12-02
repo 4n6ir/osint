@@ -25,7 +25,7 @@ class OsintStack(Stack):
             assumed_by = _iam.WebIdentityPrincipal(provider.open_id_connect_provider_arn).with_conditions(
                 {
                     "StringLike": {
-                        "token.actions.githubusercontent.com:sub": "repo:jblukach/osint:*"
+                        "token.actions.githubusercontent.com:sub": "repo:jblukach@84751182/osint@683256204:*"
                     }
                 }
             )

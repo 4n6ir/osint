@@ -14,7 +14,13 @@ from constructs import Construct
 
 class OsintDownload(Stack):
 
-    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        duckdb_layer: _lambda.LayerVersion,
+        **kwargs
+    ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
         account = Stack.of(self).account

@@ -16,10 +16,14 @@ Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per 
 | `OsintS3` | `osint-domains-<region>-<account>` and `osint-addresses-<region>-<account>` buckets, no versioning, 1 day expiration |
 | `OsintDb` | `source` DynamoDB table |
 | `OsintList` | `list` Lambda, hourly schedule, `osint-download` queue and `osint-download-dlq` |
-| `OsintDownload` | `download` Lambda, triggered by the queue one message at a time |
+| `OsintLayer` | DuckDB Python 3.14 ARM64 layer sourced from `s3://packages-use2-lukach-io/duckdb.zip` |
+| `OsintDownload` | `download` Lambda, triggered by the queue one message at a time, with the DuckDB layer attached |
 
-Both Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime, so there are no layers.
+Both Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime.
 The download Lambda has 1 GiB of memory to accommodate deduplication of large domain feeds.
+
+The DuckDB layer must be packaged for Python 3.14 on ARM64 and uploaded to
+`s3://packages-use2-lukach-io/duckdb.zip` before deploying `OsintLayer`.
 
 ## Adding a source
 

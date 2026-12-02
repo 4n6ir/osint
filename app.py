@@ -8,6 +8,7 @@ import aws_cdk as cdk
 
 from osint.osint_db import OsintDb
 from osint.osint_download import OsintDownload
+from osint.osint_layer import OsintLayer
 from osint.osint_list import OsintList
 from osint.osint_s3 import OsintS3
 from osint.osint_stack import OsintStack
@@ -48,14 +49,22 @@ list_stack = OsintList(
 )
 list_stack.add_stack_dependency(db_stack)
 
+layer_stack = OsintLayer(
+    app, 'OsintLayer',
+    env = env,
+    synthesizer = synthesizer
+)
+
 download_stack = OsintDownload(
     app, 'OsintDownload',
+    duckdb_layer = layer_stack.duckdb,
     env = env,
     synthesizer = synthesizer
 )
 download_stack.add_stack_dependency(s3_stack)
 download_stack.add_stack_dependency(db_stack)
 download_stack.add_stack_dependency(list_stack)
+download_stack.add_stack_dependency(layer_stack)
 
 cdk.Tags.of(app).add('Alias','osint')
 cdk.Tags.of(app).add('Domain','lukach.io')
