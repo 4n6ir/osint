@@ -6,24 +6,85 @@ Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per 
 
 1. The `list` Lambda runs at the top of every hour. It reads the `source` table and puts one SQS message on the `osint-download` queue for each feed that should run.
 2. The `download` Lambda picks up each message, fetches the feed, keeps the lines it understands, and uploads `<fname>.csv` to the root of the right bucket.
-3. Files in both buckets are deleted after 1 day, so old indicators age out on their own.
+3. Files in the addresses and domains buckets are deleted after 1 day, so old indicators age out on their own.
+4. The `build` Lambda runs at five minutes past each hour (UTC), builds the IP database from the address CSVs and IP sources, and uploads `ips/ips.duckdb` to the built bucket.
 
 ## Stacks
 
 | Stack | What's in it |
 | --- | --- |
 | `OsintStack` | GitHub Actions OIDC role used for deployments |
-| `OsintS3` | `osint-domains-<region>-<account>` and `osint-addresses-<region>-<account>` buckets, no versioning, 1 day expiration |
+| `OsintS3` | `osint-domains-<region>-<account>` and `osint-addresses-<region>-<account>` buckets with 1 day expiration, plus `osint-built-<region>-<account>` without expiration; no versioning |
 | `OsintDb` | `source` DynamoDB table |
 | `OsintList` | `list` Lambda, hourly schedule, `osint-download` queue and `osint-download-dlq` |
 | `OsintLayer` | DuckDB Python 3.14 ARM64 layer sourced from `s3://packages-use2-lukach-io/duckdb.zip` |
-| `OsintDownload` | `download` Lambda, triggered by the queue one message at a time, with the DuckDB layer attached |
+| `OsintDownload` | `download` Lambda, triggered by the queue one message at a time |
+| `OsintBuild` | ARM `build` Lambda with the DuckDB layer; EventBridge schedule `cron(5 * ? * * *)` |
 
-Both Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime.
+The Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime.
 The download Lambda has 1 GiB of memory to accommodate deduplication of large domain feeds.
 
 The DuckDB layer must be packaged for Python 3.14 on ARM64 and uploaded to
 `s3://packages-use2-lukach-io/duckdb.zip` before deploying `OsintLayer`.
+
+## IP database
+
+The database contains `ips(ip BLOB, id BIGINT)`, `source(id BIGINT, attrib VARCHAR)`,
+and `metadata(last_updated VARCHAR)`. The metadata table has one row with the
+UTC build completion timestamp, such as `2026-12-01T08:30:46Z`. Query it with
+`SELECT last_updated FROM metadata`. The timestamp describes when the database
+was built, not when each feed was downloaded.
+Each IP is stored as a one-byte IP version (`04` or `06`) followed by the
+4-byte IPv4 or 16-byte IPv6 address in network byte order. The version byte
+keeps IPv4 distinct from IPv4-mapped IPv6 and lets bytewise ranges stay within
+one address family. Rows are sorted by IP and source ID; duplicate addresses
+from different sources retain their separate attributions. DuckDB's automatic
+zone maps can skip row groups for range queries without a separate index.
+
+For example, find addresses within 100 of an IP and join their attribution:
+
+```python
+import ipaddress
+import duckdb
+
+address = ipaddress.ip_address('2001:db8::1')
+maximum = (1 << address.max_prefixlen) - 1
+lower = type(address)(max(0, int(address) - 100))
+upper = type(address)(min(maximum, int(address) + 100))
+
+def key(ip):
+    return bytes([ip.version]) + ip.packed
+
+with duckdb.connect('/tmp/ips.duckdb', read_only=True) as db:
+    rows = db.execute("""
+        SELECT ips.ip, source.attrib
+        FROM ips JOIN source USING (id)
+        WHERE ips.ip BETWEEN ? AND ?
+        ORDER BY ips.ip
+    """, [key(lower), key(upper)]).fetchall()
+    for ip, attrib in rows:
+        print(ipaddress.ip_address(ip[1:]), attrib)
+```
+
+The build is configured for one 15-minute invocation, 10 GiB memory, and 10 GiB
+of `/tmp`, with DuckDB limited to 5 GB of memory and four threads. It downloads
+one CSV at a time and publishes only after the database is complete and all
+IDs have attributions. It logs input and output sizes, row count, and elapsed
+time. On normal success or failure it removes its temporary files; if Lambda
+terminates the process abruptly, cleanup cannot run until the next invocation
+in that execution environment. A deadline guard tries to stop work 30 seconds
+before timeout. Monitor duration, memory, and storage with real Lambda runs:
+the 15-minute and 10-GiB limits cannot be guaranteed as feeds grow.
+On 2026-12-02, a deployed build configured with 8 GiB memory processed 6,840,174 rows in 22 seconds using
+693 MiB of memory and produced a 35,926,016-byte database from 131,035,551
+bytes of CSV input. Recheck these figures as the feeds change.
+
+The five-minute schedule assumes downloads have finished, but does not wait
+for them or provide a snapshot across independently updated S3 objects.
+Failed or delayed downloads can leave an older CSV in the build. The built
+bucket retains the last successful file when a build fails. For a query Lambda,
+download the S3 object to `/tmp` and cache it by object version or ETag rather
+than updating function code; refresh the cached copy when the object changes.
 
 ## Adding a source
 
@@ -33,7 +94,7 @@ Each feed is one item in the `source` table:
 | --- | --- | --- |
 | `pk` | `DL#` | Always `DL#` |
 | `sk` | `DL#feedwalla` | `DL#` + `fname` |
-| `id` | `1` | Number, starts at 1. Written into every output line |
+| `id` | `1` | Integer or digit string, starts at 1. Written into every output line |
 | `fname` | `feedwalla` | Output file is `<fname>.csv` |
 | `link` | `https://api.github.com/repos/jblukach/feedwalla/releases/latest` | Where to download from |
 | `attrib` | `https://github.com/jblukach/feedwalla` | Credit for the source |

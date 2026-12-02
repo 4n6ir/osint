@@ -15,7 +15,7 @@ class OsintS3(Stack):
         account = Stack.of(self).account
         region = Stack.of(self).region
 
-        for name in ('domains', 'addresses'):
+        for name in ('domains', 'addresses', 'built'):
 
             _s3.Bucket(
                 self, name,
@@ -26,7 +26,7 @@ class OsintS3(Stack):
                 versioned = False,
                 removal_policy = RemovalPolicy.DESTROY,
                 auto_delete_objects = True,
-                lifecycle_rules = [
+                lifecycle_rules = [] if name == 'built' else [
                     _s3.LifecycleRule(
                         expiration = Duration.days(1)
                     )

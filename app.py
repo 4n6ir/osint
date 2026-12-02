@@ -7,6 +7,7 @@ os.environ.setdefault('JSII_RUNTIME_PACKAGE_CACHE_ROOT', os.path.expanduser('~/.
 import aws_cdk as cdk
 
 from osint.osint_db import OsintDb
+from osint.osint_build import OsintBuild
 from osint.osint_download import OsintDownload
 from osint.osint_layer import OsintLayer
 from osint.osint_list import OsintList
@@ -65,6 +66,16 @@ download_stack.add_stack_dependency(s3_stack)
 download_stack.add_stack_dependency(db_stack)
 download_stack.add_stack_dependency(list_stack)
 download_stack.add_stack_dependency(layer_stack)
+
+build_stack = OsintBuild(
+    app, 'OsintBuild',
+    duckdb_layer = layer_stack.duckdb,
+    env = env,
+    synthesizer = synthesizer
+)
+build_stack.add_stack_dependency(s3_stack)
+build_stack.add_stack_dependency(db_stack)
+build_stack.add_stack_dependency(layer_stack)
 
 cdk.Tags.of(app).add('Alias','osint')
 cdk.Tags.of(app).add('Domain','lukach.io')
