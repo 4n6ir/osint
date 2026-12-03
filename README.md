@@ -15,6 +15,8 @@ Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per 
 | --- | --- |
 | `OsintStack` | GitHub Actions OIDC role used for deployments |
 | `OsintS3` | `osint-domains-<region>-<account>` and `osint-addresses-<region>-<account>` buckets with 1 day expiration, plus `osint-built-<region>-<account>` without expiration; no versioning |
+| `OsintS3Use1` | Built bucket only in us-east-1, without expiration or versioning |
+| `OsintS3Usw2` | Built bucket only in us-west-2, without expiration or versioning |
 | `OsintDb` | `source` and `tld` DynamoDB tables |
 | `OsintTld` | ARM TLD refresh Lambda; daily schedule `cron(0 0 ? * * *)` at midnight UTC |
 | `OsintList` | `list` Lambda, hourly schedule, `osint-download` queue and `osint-download-dlq` |
@@ -23,6 +25,7 @@ Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per 
 | `OsintLayerUsw2` | Same DuckDB layer in us-west-2, sourced from `s3://packages-usw2-lukach-io/duckdb.zip` |
 | `OsintDownload` | `download` Lambda, triggered by the queue one message at a time |
 | `OsintBuild` | Separate ARM IP and DNS build Lambdas with the DuckDB layer; EventBridge schedule `cron(5 * ? * * *)` |
+| `OsintSearch`, `OsintSearchUse1`, `OsintSearchUsw2` | Exact function names `ips`, `dns`, and `attrib` in us-east-2, us-east-1, and us-west-2, with each region's DuckDB layer |
 
 The Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime.
 The download Lambda has 1 GiB of memory to accommodate deduplication of large domain feeds.
@@ -34,6 +37,32 @@ The buckets must be in their respective regions. Deploy the layers with
 Each target region must be CDK-bootstrapped with the `lukach` qualifier.
 These stacks publish the supplied ZIP; they do not compile DuckDB or copy
 packages between buckets. The IP and DNS builders continue using the us-east-2 layer.
+
+Deploy the built buckets with
+`cdk deploy OsintS3 OsintS3Use1 OsintS3Usw2 --profile osint`.
+Deploying `OsintS3` also uploads `code/ips.py`, `code/dns.py`, and `code/attrib.py`
+as `ips.py`, `dns.py`, and `attrib.py` at the root of the us-east-2 built bucket. Only these three code
+files are uploaded; existing database objects and other objects are not pruned.
+The code files are Hello World placeholders. The regional buckets are
+created for future Lambda updates; no database replication or Lambda code
+updates are configured by this change.
+
+## Search placeholders
+
+Deploy `OsintSearch`, `OsintSearchUse1`, and `OsintSearchUsw2` to create the
+`ips`, `dns`, and `attrib` Lambdas in each region. All use Python 3.14 ARM64, 256 MiB
+memory, a 30-second timeout, and that region's DuckDB layer. The handlers
+return an HTTP-compatible response with status 200 and body `Hello World!`;
+direct Lambda invocations receive that same response object.
+
+Each region must contain the SSM String parameters `/account/api`,
+`/account/beta`, and `/account/agent`, with the allowed 12-digit account IDs.
+They are resolved at deployment time. Each account receives resource-policy
+permission for direct invocation, and API Gateway invocation is restricted
+to those accounts and the function's region. Direct callers also need an
+identity policy allowing `lambda:InvokeFunction` on the target function ARN.
+No HTTP API Gateway, routes, search logic, or database downloads are created yet.
+Existing functions named `ips`, `dns`, or `attrib` must not conflict with these stacks.
 
 ## IP database
 

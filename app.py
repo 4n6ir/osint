@@ -12,6 +12,7 @@ from osint.osint_download import OsintDownload
 from osint.osint_layer import OsintLayer
 from osint.osint_list import OsintList
 from osint.osint_s3 import OsintS3
+from osint.osint_search import OsintSearch
 from osint.osint_stack import OsintStack
 from osint.osint_tld import OsintTld
 
@@ -37,6 +38,20 @@ s3_stack = OsintS3(
     env = env,
     synthesizer = synthesizer
 )
+
+for stack_name, region in (
+    ('OsintS3Use1', 'us-east-1'),
+    ('OsintS3Usw2', 'us-west-2')
+):
+    OsintS3(
+        app, stack_name,
+        built_only = True,
+        env = cdk.Environment(
+            account = os.getenv('CDK_DEFAULT_ACCOUNT'),
+            region = region
+        ),
+        synthesizer = synthesizer
+    )
 
 db_stack = OsintDb(
     app, 'OsintDb',
@@ -64,12 +79,28 @@ layer_stack = OsintLayer(
     synthesizer = synthesizer
 )
 
+OsintSearch(
+    app, 'OsintSearch',
+    duckdb_layer = layer_stack.duckdb,
+    env = env,
+    synthesizer = synthesizer
+)
+
 for stack_name, region in (
     ('OsintLayerUse1', 'us-east-1'),
     ('OsintLayerUsw2', 'us-west-2')
 ):
-    OsintLayer(
+    regional_layer = OsintLayer(
         app, stack_name,
+        env = cdk.Environment(
+            account = os.getenv('CDK_DEFAULT_ACCOUNT'),
+            region = region
+        ),
+        synthesizer = synthesizer
+    )
+    OsintSearch(
+        app, stack_name.replace('Layer', 'Search'),
+        duckdb_layer = regional_layer.duckdb,
         env = cdk.Environment(
             account = os.getenv('CDK_DEFAULT_ACCOUNT'),
             region = region
