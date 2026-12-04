@@ -25,6 +25,7 @@ Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per 
 | `OsintLayerUsw2` | Same DuckDB layer in us-west-2, sourced from `s3://packages-usw2-lukach-io/duckdb.zip` |
 | `OsintDownload` | `download` Lambda, triggered by the queue one message at a time |
 | `OsintBuild` | Separate ARM IP and DNS build Lambdas with the DuckDB layer; EventBridge schedule `cron(5 * ? * * *)` |
+| `OsintUpdate` | ARM `update` Lambda that packages and updates `attrib` in all three regions on invocation |
 | `OsintSearch`, `OsintSearchUse1`, `OsintSearchUsw2` | Exact function names `ips`, `dns`, and `attrib` in us-east-2, us-east-1, and us-west-2, with each region's DuckDB layer |
 
 The Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime.
@@ -43,17 +44,31 @@ Deploy the built buckets with
 Deploying `OsintS3` also uploads `code/ips.py`, `code/dns.py`, and `code/attrib.py`
 as `ips.py`, `dns.py`, and `attrib.py` at the root of the us-east-2 built bucket. Only these three code
 files are uploaded; existing database objects and other objects are not pruned.
-The code files are Hello World placeholders. The regional buckets are
-created for future Lambda updates; no database replication or Lambda code
-updates are configured by this change.
+The `ips` and `dns` code files are Hello World placeholders. The regional
+buckets do not yet receive database replication.
 
-## Search placeholders
+## Search and attribution
 
 Deploy `OsintSearch`, `OsintSearchUse1`, and `OsintSearchUsw2` to create the
 `ips`, `dns`, and `attrib` Lambdas in each region. All use Python 3.14 ARM64, 256 MiB
-memory, a 30-second timeout, and that region's DuckDB layer. The handlers
-return an HTTP-compatible response with status 200 and body `Hello World!`;
-direct Lambda invocations receive that same response object.
+memory, a 30-second timeout, and that region's DuckDB layer. The `ips` and
+`dns` handlers return an HTTP-compatible response with body `Hello World!`.
+
+Deploy `OsintUpdate` in us-east-2 after deploying the built buckets and search
+stacks in all three regions. Invoke `update` manually to query all `DL#`
+sources, including those without a `run` field but excluding `run = no`. It
+packages the us-east-2 built bucket's `attrib.py` with an attribution snapshot
+and uploads `attrib.zip` to each built bucket before updating each `attrib`
+function. The updater waits for each update and verifies its code hash. Invoke
+it again after changing sources or deploying new attribution code. The initial
+search stack deployment does not include the snapshot, so `attrib` requires
+an update invocation before it can return data. Redeploying search code may
+also require invoking `update` again.
+
+The `attrib` response body is indented JSON with an `attribution` object.
+Its `addresses` and `domains` objects each contain a `count` of source rows
+and a `sources` array of attribution values. Duplicate values count separately.
+The updater packages in memory and does not write to `/tmp`.
 
 Each region must contain the SSM String parameters `/account/api`,
 `/account/beta`, and `/account/agent`, with the allowed 12-digit account IDs.
@@ -61,7 +76,7 @@ They are resolved at deployment time. Each account receives resource-policy
 permission for direct invocation, and API Gateway invocation is restricted
 to those accounts and the function's region. Direct callers also need an
 identity policy allowing `lambda:InvokeFunction` on the target function ARN.
-No HTTP API Gateway, routes, search logic, or database downloads are created yet.
+No HTTP API Gateway, routes, IP/DNS search logic, or database downloads are created yet.
 Existing functions named `ips`, `dns`, or `attrib` must not conflict with these stacks.
 
 ## IP database

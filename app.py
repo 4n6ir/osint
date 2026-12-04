@@ -15,6 +15,7 @@ from osint.osint_s3 import OsintS3
 from osint.osint_search import OsintSearch
 from osint.osint_stack import OsintStack
 from osint.osint_tld import OsintTld
+from osint.osint_update import OsintUpdate
 
 app = cdk.App()
 
@@ -128,6 +129,14 @@ build_stack = OsintBuild(
 build_stack.add_stack_dependency(s3_stack)
 build_stack.add_stack_dependency(db_stack)
 build_stack.add_stack_dependency(layer_stack)
+
+update_stack = OsintUpdate(
+    app, 'OsintUpdate',
+    env = env,
+    synthesizer = synthesizer
+)
+update_stack.add_stack_dependency(s3_stack)
+update_stack.add_stack_dependency(db_stack)
 
 cdk.Tags.of(app).add('Alias','osint')
 cdk.Tags.of(app).add('Domain','lukach.io')
