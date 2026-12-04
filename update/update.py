@@ -1,8 +1,11 @@
 import base64
 import hashlib
+import glob
 import io
 import json
 import os
+import shutil
+import tempfile
 import zipfile
 
 import boto3
@@ -10,9 +13,36 @@ from boto3.dynamodb.conditions import Key
 
 
 REGIONS = ('us-east-1', 'us-east-2', 'us-west-2')
+TEMP_PREFIX = 'osint-update-'
+MAX_UNZIPPED_BYTES = 250 * 1024 * 1024
+
+
+def deploy(name, package, expected_hash, account):
+    for region in REGIONS:
+        bucket = f'osint-built-{region}-{account}'
+        print(f'Updating {name} in {region}')
+        s3 = boto3.client('s3', region_name=region)
+        if isinstance(package, bytes):
+            s3.put_object(Bucket=bucket, Key=f'{name}.zip', Body=package)
+        else:
+            s3.upload_file(package, bucket, f'{name}.zip')
+        client = boto3.client('lambda', region_name=region)
+        client.update_function_code(FunctionName=name, S3Bucket=bucket, S3Key=f'{name}.zip')
+        client.get_waiter('function_updated_v2').wait(FunctionName=name)
+        configuration = client.get_function_configuration(FunctionName=name)
+        if configuration.get('LastUpdateStatus') != 'Successful':
+            raise RuntimeError(f"Failed to update {name} in {region}: {configuration}")
+        if configuration.get('CodeSha256') != expected_hash:
+            raise RuntimeError(f'Unexpected {name} code hash in {region}')
+        print(f'Updated {name} in {region}')
 
 
 def handler(event, context):
+    for path in glob.glob(os.path.join(tempfile.gettempdir(), TEMP_PREFIX + '*')):
+        if os.path.islink(path) or not os.path.isdir(path):
+            raise RuntimeError(f'Unexpected update temporary path: {path}')
+        shutil.rmtree(path)
+
     table = boto3.resource('dynamodb').Table(os.environ['DYNAMODB_TABLE'])
     addresses = []
     domains = []
@@ -46,20 +76,23 @@ def handler(event, context):
     payload = package.getvalue()
     expected_hash = base64.b64encode(hashlib.sha256(payload).digest()).decode('ascii')
 
-    for region in REGIONS:
-        bucket = f'osint-built-{region}-{account}'
-        print(f'Updating attrib in {region}')
-        boto3.client('s3', region_name=region).put_object(
-            Bucket=bucket, Key='attrib.zip', Body=payload
-        )
-        client = boto3.client('lambda', region_name=region)
-        client.update_function_code(FunctionName='attrib', S3Bucket=bucket, S3Key='attrib.zip')
-        client.get_waiter('function_updated_v2').wait(FunctionName='attrib')
-        configuration = client.get_function_configuration(FunctionName='attrib')
-        if configuration.get('LastUpdateStatus') != 'Successful':
-            raise RuntimeError(f"Failed to update attrib in {region}: {configuration}")
-        if configuration.get('CodeSha256') != expected_hash:
-            raise RuntimeError(f'Unexpected attrib code hash in {region}')
-        print(f'Updated attrib in {region}')
+    deploy('attrib', payload, expected_hash, account)
 
-    return {'statusCode': 200, 'body': json.dumps('Updated attribution in all regions')}
+    with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX) as directory:
+        source_path = os.path.join(directory, 'ips.py')
+        database_path = os.path.join(directory, 'ips.duckdb')
+        package_path = os.path.join(directory, 'ips.zip')
+        s3.download_file(source_bucket, 'ips.py', source_path)
+        s3.download_file(source_bucket, 'ips/ips.duckdb', database_path)
+        if os.path.getsize(source_path) + os.path.getsize(database_path) > MAX_UNZIPPED_BYTES:
+            raise ValueError('IP package exceeds Lambda uncompressed size limit')
+        with zipfile.ZipFile(package_path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.write(source_path, 'ips.py')
+            archive.write(database_path, 'ips.duckdb')
+        digest = hashlib.sha256()
+        with open(package_path, 'rb') as package_file:
+            for chunk in iter(lambda: package_file.read(1024 * 1024), b''):
+                digest.update(chunk)
+        deploy('ips', package_path, base64.b64encode(digest.digest()).decode('ascii'), account)
+
+    return {'statusCode': 200, 'body': json.dumps('Updated attribution and IP search in all regions')}

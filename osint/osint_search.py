@@ -35,7 +35,7 @@ class OsintSearch(Stack):
                 handler = f'{name}.handler',
                 layers = [duckdb_layer],
                 timeout = Duration.seconds(30),
-                memory_size = 256
+                memory_size = 512 if name == 'ips' else 256
             )
             _logs.LogGroup(
                 self, name + 'logs',

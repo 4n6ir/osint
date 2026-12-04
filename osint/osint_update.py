@@ -43,9 +43,16 @@ class OsintUpdate(Stack):
             )
             bucket.grant_put(update, 'attrib.zip')
             bucket.grant_read(update, 'attrib.zip')
+            bucket.grant_put(update, 'ips.zip')
+            bucket.grant_read(update, 'ips.zip')
             if region == 'us-east-2':
                 bucket.grant_read(update, 'attrib.py')
+                bucket.grant_read(update, 'ips.py')
+                bucket.grant_read(update, 'ips/ips.duckdb')
             update.add_to_role_policy(_iam.PolicyStatement(
                 actions=['lambda:UpdateFunctionCode', 'lambda:GetFunction', 'lambda:GetFunctionConfiguration'],
-                resources=[f'arn:{self.partition}:lambda:{region}:{self.account}:function:attrib']
+                resources=[
+                    f'arn:{self.partition}:lambda:{region}:{self.account}:function:{name}'
+                    for name in ('attrib', 'ips')
+                ]
             ))

@@ -24,13 +24,14 @@ class UpdateStackTests(unittest.TestCase):
         ]
         resources = [resource for statement in statements for resource in statement['Resource']]
         for region in ('us-east-1', 'us-east-2', 'us-west-2'):
-            with self.subTest(region=region):
-                self.assertIn({
-                    'Fn::Join': ['', [
-                        'arn:', {'Ref': 'AWS::Partition'},
-                        f':s3:::osint-built-{region}-123456789012/attrib.zip'
-                    ]]
-                }, resources)
+            for name in ('attrib', 'ips'):
+                with self.subTest(region=region, name=name):
+                    self.assertIn({
+                        'Fn::Join': ['', [
+                            'arn:', {'Ref': 'AWS::Partition'},
+                            f':s3:::osint-built-{region}-123456789012/{name}.zip'
+                        ]]
+                    }, resources)
 
 
 if __name__ == '__main__':

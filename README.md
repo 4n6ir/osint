@@ -25,7 +25,7 @@ Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per 
 | `OsintLayerUsw2` | Same DuckDB layer in us-west-2, sourced from `s3://packages-usw2-lukach-io/duckdb.zip` |
 | `OsintDownload` | `download` Lambda, triggered by the queue one message at a time |
 | `OsintBuild` | Separate ARM IP and DNS build Lambdas with the DuckDB layer; EventBridge schedule `cron(5 * ? * * *)` |
-| `OsintUpdate` | ARM `update` Lambda that packages and updates `attrib` in all three regions on invocation |
+| `OsintUpdate` | ARM `update` Lambda that packages and updates `attrib` and `ips` in all three regions on invocation |
 | `OsintSearch`, `OsintSearchUse1`, `OsintSearchUsw2` | Exact function names `ips`, `dns`, and `attrib` in us-east-2, us-east-1, and us-west-2, with each region's DuckDB layer |
 
 The Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime.
@@ -44,15 +44,15 @@ Deploy the built buckets with
 Deploying `OsintS3` also uploads `code/ips.py`, `code/dns.py`, and `code/attrib.py`
 as `ips.py`, `dns.py`, and `attrib.py` at the root of the us-east-2 built bucket. Only these three code
 files are uploaded; existing database objects and other objects are not pruned.
-The `ips` and `dns` code files are Hello World placeholders. The regional
-buckets do not yet receive database replication.
+The `dns` code file is a Hello World placeholder.
 
 ## Search and attribution
 
 Deploy `OsintSearch`, `OsintSearchUse1`, and `OsintSearchUsw2` to create the
-`ips`, `dns`, and `attrib` Lambdas in each region. All use Python 3.14 ARM64, 256 MiB
-memory, a 30-second timeout, and that region's DuckDB layer. The `ips` and
-`dns` handlers return an HTTP-compatible response with body `Hello World!`.
+`ips`, `dns`, and `attrib` Lambdas in each region. All use Python 3.14 ARM64,
+a 30-second timeout, and that region's DuckDB layer. `ips` uses 512 MiB;
+`dns` and `attrib` use 256 MiB. The `dns`
+handler returns an HTTP-compatible response with body `Hello World!`.
 
 Deploy `OsintUpdate` in us-east-2 after deploying the built buckets and search
 stacks in all three regions. Invoke `update` manually to query all `DL#`
@@ -65,10 +65,88 @@ search stack deployment does not include the snapshot, so `attrib` requires
 an update invocation before it can return data. Redeploying search code may
 also require invoking `update` again.
 
+The same invocation packages `ips.py` and `ips/ips.duckdb` from the us-east-2
+built bucket as `ips.zip`, uploads it to each built bucket, and updates the
+regional `ips` functions. It updates attribution first; a later IP update
+failure is reported and may leave the regions on different versions. Retry
+the invocation after correcting the failure. Redeploy `OsintS3` after changing
+the search code, and redeploy `OsintUpdate` for its permissions and code.
+The IP database is a snapshot: invoke `update` again after a build to publish
+it. Lambda limits the uncompressed ZIP and its layers together to 250 MiB;
+deployment can fail as the database or DuckDB layer grows. The updater uses
+a temporary directory for the IP package and cleans it on completion, failure,
+or the next invocation after an abrupt termination. `ips` also requires an
+update invocation after the initial search stack deployment.
+
+`ips` accepts direct events with `ip` or `ips`, and API Gateway HTTP API events
+with `/osint/ips/<ip>`, repeated `ip` query parameters, JSON bodies, or GET `/osint/ips`
+using the caller's source IP. Strings may be comma-separated. It also exposes
+the MCP `ips_lookup` tool. Requests are limited to 300 IPs and 256 KiB bodies.
+Each result contains the normalized requested `ip`, its `attribution` list, and
+`neighbors`: listed IPs within 13 numeric addresses before or after it, each
+with its own attribution list. The queried IP itself is not a neighbor;
+duplicate attribution values for an IP are shown once. Invalid IPs get an
+individual error. The response includes `requested_count` and the database
+`last_updated` timestamp; direct invocations return the object and HTTP
+invocations return it in a JSON response body.
+
+### IP search examples
+
+The HTTP API supports GET by path or query, and POST with a JSON body:
+
+```bash
+# Look up the visitor's IP (GET only)
+curl 'https://api.lukach.io/osint/ips'
+
+curl 'https://api.lukach.io/osint/ips/1.1.1.1'
+curl 'https://api.lukach.io/osint/ips?ip=1.1.1.1'
+curl 'https://api.lukach.io/osint/ips?ip=1.1.1.1,2606:4700:4700::1111'
+curl 'https://api.lukach.io/osint/ips?ip=1.1.1.1&ip=8.8.8.8'
+curl --request POST 'https://api.lukach.io/osint/ips' \
+    --header 'content-type: application/json' \
+    --data '{"ips":["1.1.1.1","8.8.8.8"]}'
+```
+
+POST also accepts `{"ip":"1.1.1.1"}` or a JSON array. For GET without an
+address, API Gateway must supply `requestContext.http.sourceIp`. Empty input
+otherwise returns HTTP 400; too many IPs returns 400, an oversized body 413,
+and insufficient time remaining 503.
+
+Invoke the Lambda directly with an `ip` or `ips` event:
+
+```python
+import json
+import os
+
+import boto3
+
+client = boto3.client('lambda', region_name='us-east-1')
+response = client.invoke(
+    FunctionName=os.environ['OSINT_IPS_FUNCTION_ARN'],
+    InvocationType='RequestResponse',
+    Payload=json.dumps({'ips': ['1.1.1.1', '8.8.8.8']}).encode()
+)
+payload = json.load(response['Payload'])
+if response.get('FunctionError'):
+    raise RuntimeError(payload)
+print(json.dumps(payload, indent=2))
+```
+
+Set `OSINT_IPS_FUNCTION_ARN` to the regional `ips` function ARN. A direct
+invocation has no visitor IP to infer, so it must supply at least one address.
+For MCP, send a JSON-RPC `tools/call` request with tool name `ips_lookup` and
+arguments such as `{"ips":["1.1.1.1","8.8.8.8"]}`. The handler also supports
+`initialize`, `notifications/initialized`, and `tools/list`.
+
+On 2026-12-04, a warm us-east-1 `ips` Lambda with 256 MiB memory took 15.28
+seconds for 300 distinct IPs sampled from the built database, producing 1,178
+neighbor entries. Lambda reported a maximum memory use of 201 MiB for that
+execution environment. This is one measurement, not a guarantee: monitor
+duration, memory, and response size as the database and request mix change.
+
 The `attrib` response body is indented JSON with an `attribution` object.
 Its `addresses` and `domains` objects each contain a `count` of source rows
 and a `sources` array of attribution values. Duplicate values count separately.
-The updater packages in memory and does not write to `/tmp`.
 
 Each region must contain the SSM String parameters `/account/api`,
 `/account/beta`, and `/account/agent`, with the allowed 12-digit account IDs.
@@ -76,7 +154,8 @@ They are resolved at deployment time. Each account receives resource-policy
 permission for direct invocation, and API Gateway invocation is restricted
 to those accounts and the function's region. Direct callers also need an
 identity policy allowing `lambda:InvokeFunction` on the target function ARN.
-No HTTP API Gateway, routes, IP/DNS search logic, or database downloads are created yet.
+This repository does not create the HTTP API Gateway or its routes; DNS search
+logic is not implemented yet.
 Existing functions named `ips`, `dns`, or `attrib` must not conflict with these stacks.
 
 ## IP database
@@ -134,9 +213,7 @@ bytes of CSV input. Recheck these figures as the feeds change.
 The five-minute schedule assumes downloads have finished, but does not wait
 for them or provide a snapshot across independently updated S3 objects.
 Failed or delayed downloads can leave an older CSV in the build. The built
-bucket retains the last successful file when a build fails. For a query Lambda,
-download the S3 object to `/tmp` and cache it by object version or ETag rather
-than updating function code; refresh the cached copy when the object changes.
+bucket retains the last successful file when a build fails.
 
 ## DNS database
 

@@ -38,12 +38,26 @@ class UpdateTests(unittest.TestCase):
         self.s3['us-east-2'].get_object.return_value = {'Body': io.BytesIO(source)}
         for region in update.REGIONS:
             def configuration(FunctionName, region=region):
-                payload = self.s3[region].put_object.call_args.kwargs['Body']
+                if FunctionName == 'attrib':
+                    payload = self.s3[region].put_object.call_args.kwargs['Body']
+                else:
+                    payload = self.packages[region]
                 return {
                     'LastUpdateStatus': 'Successful',
                     'CodeSha256': base64.b64encode(hashlib.sha256(payload).digest()).decode('ascii')
                 }
             self.lambdas[region].get_function_configuration.side_effect = configuration
+            self.s3[region].upload_file.side_effect = (
+                lambda path, bucket, key, region=region:
+                self.packages.__setitem__(region, Path(path).read_bytes())
+            )
+        self.packages = {}
+        def download(bucket, key, path):
+            Path(path).write_bytes({
+                'ips.py': Path('code/ips.py').read_bytes(),
+                'ips/ips.duckdb': b'example database'
+            }[key])
+        self.s3['us-east-2'].download_file.side_effect = download
 
         self.env = patch.dict(os.environ, {'DYNAMODB_TABLE': 'source', 'ACCOUNT_ID': '123456789012'})
         self.env.start()
@@ -76,10 +90,17 @@ class UpdateTests(unittest.TestCase):
             upload = self.s3[region].put_object.call_args.kwargs
             self.assertEqual((upload['Bucket'], upload['Key']), (bucket, 'attrib.zip'))
             packages.append(upload['Body'])
-            self.lambdas[region].update_function_code.assert_called_once_with(
-                FunctionName='attrib', S3Bucket=bucket, S3Key='attrib.zip'
-            )
-            self.lambdas[region].get_waiter.return_value.wait.assert_called_once_with(FunctionName='attrib')
+            self.assertEqual(self.lambdas[region].update_function_code.call_args_list, [
+                unittest.mock.call(FunctionName='attrib', S3Bucket=bucket, S3Key='attrib.zip'),
+                unittest.mock.call(FunctionName='ips', S3Bucket=bucket, S3Key='ips.zip')
+            ])
+            self.assertEqual(self.lambdas[region].get_waiter.return_value.wait.call_count, 2)
+            self.s3[region].upload_file.assert_called_once()
+            self.assertEqual(self.s3[region].upload_file.call_args.args[1:], (bucket, 'ips.zip'))
+            with zipfile.ZipFile(io.BytesIO(self.packages[region])) as archive:
+                self.assertEqual(set(archive.namelist()), {'ips.py', 'ips.duckdb'})
+                self.assertEqual(archive.read('ips.duckdb'), b'example database')
+        self.assertEqual(len(set(self.packages.values())), 1)
         self.assertTrue(all(payload == packages[0] for payload in packages))
         with zipfile.ZipFile(io.BytesIO(packages[0])) as archive, tempfile.TemporaryDirectory() as directory:
             self.assertEqual(set(archive.namelist()), {'attrib.py', 'attrib.json'})
@@ -132,6 +153,15 @@ class UpdateTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(RuntimeError, 'bad package'):
             update.handler({}, None)
+
+    def test_ip_package_limit_prevents_ip_deployment_and_cleans_tmp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(update.tempfile, 'tempdir', directory), patch.object(update, 'MAX_UNZIPPED_BYTES', 1):
+                with self.assertRaisesRegex(ValueError, 'uncompressed size limit'):
+                    update.handler({}, None)
+            self.assertEqual(os.listdir(directory), [])
+        for region in update.REGIONS:
+            self.s3[region].upload_file.assert_not_called()
 
 
 if __name__ == '__main__':
