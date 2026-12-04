@@ -1,4 +1,5 @@
 import base64
+import datetime
 import hashlib
 import glob
 import io
@@ -68,6 +69,15 @@ def handler(event, context):
     account = os.environ['ACCOUNT_ID']
     source_bucket = f'osint-built-us-east-2-{account}'
     s3 = boto3.client('s3', region_name='us-east-2')
+    if event.get('source') == 'aws.events':
+        hour = datetime.datetime.fromisoformat(event['time']).astimezone(datetime.timezone.utc).replace(
+            minute=0, second=0, microsecond=0
+        )
+        for name in ('ips', 'dns'):
+            key = f'{name}/{name}.duckdb'
+            modified = s3.head_object(Bucket=source_bucket, Key=key)['LastModified']
+            if not hour <= modified < hour + datetime.timedelta(hours=1):
+                raise RuntimeError(f'{key} was not built for {hour.isoformat()}; update cancelled')
     source = s3.get_object(Bucket=source_bucket, Key='attrib.py')['Body'].read()
     package = io.BytesIO()
     with zipfile.ZipFile(package, 'w', compression=zipfile.ZIP_DEFLATED) as archive:

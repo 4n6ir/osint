@@ -2,12 +2,26 @@
 
 Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per source into S3. The pipeline runs in us-east-2; DuckDB layers are also published in us-east-1 and us-west-2.
 
+For regular updates, run your requests at 15 minutes past the hour.
+
 ## How it works
 
 1. The `list` Lambda runs at the top of every hour. It reads the `source` table and puts one SQS message on the `osint-download` queue for each feed that should run.
 2. The `download` Lambda picks up each message, fetches the feed, keeps the lines it understands, and uploads `<fname>.csv` to the root of the right bucket.
 3. Files in the addresses and domains buckets are deleted after 1 day, so old indicators age out on their own.
-4. The IP and DNS build Lambdas run at five minutes past each hour (UTC), build databases from the CSVs and sources, and upload `ips/ips.duckdb` and `dns/dns.duckdb` to the built bucket.
+4. At `:05` each hour (UTC), both builders independently build from the CSVs currently available in S3 and upload `ips/ips.duckdb` and `dns/dns.duckdb`, even if downloads are still queued or in flight.
+5. At `:10`, `update` checks that both database objects were uploaded during that scheduled UTC hour before publishing `ips`, `dns`, and `attrib` in all three regions.
+
+These are cron schedules, not a workflow that waits for download completion.
+Retained CSVs supply the previous successful data for slow or failed feeds.
+Downloads that finish after a builder reads their file are included in the next
+hour's build.
+If either database is missing or from another hour, the scheduled updater raises
+an error before changing any search function. Lambda's normal asynchronous
+retries may recover a short delay; otherwise that hour's publication is skipped
+and the existing search packages remain in use. Reading independently updated
+S3 objects is not an atomic snapshot. Messages in SQS or the DLQ do not block
+builds; available CSVs are still used.
 
 ## Stacks
 
@@ -25,7 +39,7 @@ Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per 
 | `OsintLayerUsw2` | Same DuckDB layer in us-west-2, sourced from `s3://packages-usw2-lukach-io/duckdb.zip` |
 | `OsintDownload` | `download` Lambda, triggered by the queue one message at a time |
 | `OsintBuild` | Separate ARM IP and DNS build Lambdas with the DuckDB layer; EventBridge schedule `cron(5 * ? * * *)` |
-| `OsintUpdate` | ARM `update` Lambda that packages and updates `attrib`, `ips`, and `dns` in all three regions on invocation |
+| `OsintUpdate` | ARM `update` Lambda that packages and updates `attrib`, `ips`, and `dns` in all three regions; EventBridge schedule `cron(10 * ? * * *)` |
 | `OsintSearch`, `OsintSearchUse1`, `OsintSearchUsw2` | Exact function names `ips`, `dns`, and `attrib` in us-east-2, us-east-1, and us-west-2, with each region's DuckDB layer |
 
 The Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime.
@@ -44,6 +58,30 @@ Deploy the built buckets with
 Deploying `OsintS3` also uploads `code/ips.py`, `code/dns.py`, and `code/attrib.py`
 as `ips.py`, `dns.py`, and `attrib.py` at the root of the us-east-2 built bucket. Only these three code
 files are uploaded; existing database objects and other objects are not pruned.
+
+## GitHub deployment
+
+[The deployment workflow](.github/workflows/osint.yaml) runs on pushes to `main`
+or through `workflow_dispatch`. It uses the CodeBuild-hosted runner label
+`codebuild-osint-${{ github.run_id }}-${{ github.run_attempt }}`. Configure
+the `osint` CodeBuild project for GitHub Actions runner jobs and add the
+repository secret `ROLE` with the deployment OIDC role ARN. CodeBuild setup is
+external to these stacks. The three DuckDB layer ZIPs, CDK bootstraps, TLD
+snapshot, and both built databases must already exist for the first publication.
+
+The job installs dependencies, runs the tests, deploys all CDK stacks, and only
+after every deployment succeeds invokes `update` synchronously. It checks both
+the Lambda invocation metadata and the returned status, since AWS CLI success
+alone does not mean the Lambda succeeded. `OsintStack` grants the deployment
+role permission to invoke only the us-east-2 `update` function. Deploy that
+stack once using existing administrative credentials if the role is not yet set
+up. Workflow deployments are serialized to avoid competing deployments.
+
+The post-deployment invocation uses the latest existing databases, without the
+scheduled current-hour requirement, so a deployment at any minute can restore
+the packaged search code and attribution. It does not run downloads or rebuild
+databases. After a database schema change, rebuild both databases before that
+publication.
 
 ## Search and attribution
 
@@ -70,8 +108,10 @@ regional `ips` functions. It updates attribution first; a later IP update
 failure is reported and may leave the regions on different versions. Retry
 the invocation after correcting the failure. Redeploy `OsintS3` after changing
 the search code, and redeploy `OsintUpdate` for its permissions and code.
-The IP database is a snapshot: invoke `update` again after a build to publish
-it. Lambda limits the uncompressed ZIP and its layers together to 250 MiB;
+The IP database is a snapshot: the `:10` schedule publishes successful hourly
+builds, or invoke `update` manually after an out-of-schedule build.
+Manual invocations with `{}` use the latest databases without the scheduled
+current-hour guard. Lambda limits the uncompressed ZIP and its layers together to 250 MiB;
 deployment can fail as the database or DuckDB layer grows. The updater uses
 a temporary directory for the IP package and cleans it on completion, failure,
 or the next invocation after an abrupt termination. `ips` also requires an
@@ -316,8 +356,8 @@ On 2026-12-02, a deployed build configured with 8 GiB memory processed 6,840,174
 693 MiB of memory and produced a 35,926,016-byte database from 131,035,551
 bytes of CSV input. Recheck these figures as the feeds change.
 
-The five-minute schedule assumes downloads have finished, but does not wait
-for them or provide a snapshot across independently updated S3 objects.
+The five-minute schedule uses available CSVs without checking SQS or waiting for
+downloads. It does not provide an atomic snapshot across independently updated S3 objects.
 Failed or delayed downloads can leave an older CSV in the build. The built
 bucket retains the last successful file when a build fails.
 

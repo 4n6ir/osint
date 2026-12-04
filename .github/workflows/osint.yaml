@@ -1,0 +1,47 @@
+name: osint
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: osint-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on:
+      - codebuild-osint-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.ROLE }}
+          aws-region: us-east-2
+      - run: npm install -g aws-cdk
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m unittest discover -s tests -p 'test_*.py'
+      - run: cdk deploy --all --require-approval never
+      - name: Publish current search packages
+        shell: bash
+        run: |
+          aws lambda invoke \
+            --function-name update \
+            --region us-east-2 \
+            --cli-read-timeout 360 \
+            "$RUNNER_TEMP/update-response.json" > "$RUNNER_TEMP/update-metadata.json"
+          cat "$RUNNER_TEMP/update-metadata.json"
+          cat "$RUNNER_TEMP/update-response.json"
+          jq -e '.StatusCode == 200 and (.FunctionError | not)' "$RUNNER_TEMP/update-metadata.json"
+          jq -e '.statusCode == 200' "$RUNNER_TEMP/update-response.json"

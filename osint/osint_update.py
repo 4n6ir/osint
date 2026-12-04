@@ -3,6 +3,8 @@ from aws_cdk import (
     RemovalPolicy,
     Stack,
     aws_dynamodb as _dynamodb,
+    aws_events as _events,
+    aws_events_targets as _targets,
     aws_iam as _iam,
     aws_lambda as _lambda,
     aws_logs as _logs,
@@ -38,6 +40,13 @@ class OsintUpdate(Stack):
         table.grant_read_data(update)
         tld = _dynamodb.Table.from_table_name(self, 'tld', table_name='tld')
         tld.grant_read_data(update)
+        event = _events.Rule(
+            self, 'event',
+            schedule=_events.Schedule.cron(
+                minute='10', hour='*', month='*', week_day='*', year='*'
+            )
+        )
+        event.add_target(_targets.LambdaFunction(update))
         for region in ('us-east-1', 'us-east-2', 'us-west-2'):
             bucket = _s3.Bucket.from_bucket_name(
                 self, f'built-{region}',

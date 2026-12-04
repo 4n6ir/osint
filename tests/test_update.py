@@ -1,4 +1,5 @@
 import base64
+import datetime
 import hashlib
 import importlib.util
 import io
@@ -60,6 +61,9 @@ class UpdateTests(unittest.TestCase):
                 'dns/dns.duckdb': b'example DNS database'
             }[key])
         self.s3['us-east-2'].download_file.side_effect = download
+        self.s3['us-east-2'].head_object.return_value = {
+            'LastModified': datetime.datetime(2026, 12, 4, 11, 6, tzinfo=datetime.timezone.utc)
+        }
 
         self.env = patch.dict(os.environ, {
             'DYNAMODB_TABLE': 'source', 'TLD_TABLE': 'tld', 'ACCOUNT_ID': '123456789012'
@@ -143,6 +147,45 @@ class UpdateTests(unittest.TestCase):
             'addresses': {'count': 0, 'sources': []},
             'domains': {'count': 0, 'sources': []}
         }})
+
+    def test_scheduled_update_requires_both_current_hour_databases(self):
+        update.handler({'source': 'aws.events', 'time': '2026-12-04T11:10:00Z'}, None)
+        self.assertEqual(self.s3['us-east-2'].head_object.call_args_list, [
+            unittest.mock.call(Bucket='osint-built-us-east-2-123456789012', Key='ips/ips.duckdb'),
+            unittest.mock.call(Bucket='osint-built-us-east-2-123456789012', Key='dns/dns.duckdb')
+        ])
+        for region in update.REGIONS:
+            self.assertEqual(self.lambdas[region].update_function_code.call_count, 3)
+
+    def test_scheduled_update_never_publishes_stale_or_wrong_hour_databases(self):
+        for key in ('ips/ips.duckdb', 'dns/dns.duckdb'):
+            for hour in (10, 12):
+                with self.subTest(key=key, hour=hour):
+                    self.table.query.side_effect = None
+                    self.table.query.return_value = {'Items': []}
+                    self.s3['us-east-2'].head_object.side_effect = lambda Bucket, Key: {
+                        'LastModified': datetime.datetime(
+                            2026, 12, 4, hour if Key == key else 11, 5, tzinfo=datetime.timezone.utc
+                        )
+                    }
+                    with self.assertRaisesRegex(RuntimeError, 'was not built for'):
+                        update.handler({'source': 'aws.events', 'time': '2026-12-04T11:10:00Z'}, None)
+                    for region in update.REGIONS:
+                        self.s3[region].put_object.assert_not_called()
+                        self.s3[region].upload_file.assert_not_called()
+                        self.lambdas[region].update_function_code.assert_not_called()
+
+    def test_missing_database_blocks_scheduled_but_not_manual_update(self):
+        self.s3['us-east-2'].head_object.side_effect = RuntimeError('database unavailable')
+        with self.assertRaisesRegex(RuntimeError, 'database unavailable'):
+            update.handler({'source': 'aws.events', 'time': '2026-12-04T11:10:00Z'}, None)
+        for region in update.REGIONS:
+            self.lambdas[region].update_function_code.assert_not_called()
+        self.table.query.side_effect = None
+        self.table.query.return_value = {'Items': []}
+        update.handler({}, None)
+        for region in update.REGIONS:
+            self.assertEqual(self.lambdas[region].update_function_code.call_count, 3)
 
     def test_failed_or_mismatched_update_is_reported(self):
         self.lambdas['us-east-1'].get_function_configuration.side_effect = None

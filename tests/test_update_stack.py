@@ -4,18 +4,23 @@ import unittest
 os.environ.setdefault('JSII_RUNTIME_PACKAGE_CACHE_ROOT', os.path.expanduser('~/.jsii-package-cache'))
 
 import aws_cdk as cdk
-from aws_cdk.assertions import Template
+from aws_cdk.assertions import Match, Template
 
 from osint.osint_update import OsintUpdate
 
 
 class UpdateStackTests(unittest.TestCase):
-    def test_updater_can_read_each_regional_package(self):
+    def test_updater_schedule_and_regional_package_permissions(self):
         app = cdk.App()
         stack = OsintUpdate(
             app, 'Test', env=cdk.Environment(account='123456789012', region='us-east-2')
         )
         template = Template.from_stack(stack)
+        function = next(iter(template.find_resources('AWS::Lambda::Function')))
+        template.has_resource_properties('AWS::Events::Rule', {
+            'ScheduleExpression': 'cron(10 * ? * * *)',
+            'Targets': [Match.object_like({'Arn': {'Fn::GetAtt': [function, 'Arn']}})]
+        })
         policies = {
             **template.find_resources('AWS::IAM::Policy'),
             **template.find_resources('AWS::IAM::ManagedPolicy')

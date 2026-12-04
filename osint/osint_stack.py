@@ -39,6 +39,13 @@ class OsintStack(Stack):
 
         github.add_to_policy(
             _iam.PolicyStatement(
+                actions=['lambda:InvokeFunction'],
+                resources=[f'arn:{self.partition}:lambda:us-east-2:{account}:function:update']
+            )
+        )
+
+        github.add_to_policy(
+            _iam.PolicyStatement(
                 actions = [
                     'cloudformation:CreateChangeSet',
                     'cloudformation:DeleteChangeSet',

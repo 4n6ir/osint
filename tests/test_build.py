@@ -50,8 +50,11 @@ class BuildTests(unittest.TestCase):
         resource = patch.object(build.boto3, 'resource')
         resource.start().return_value.Table.return_value = self.table
         self.addCleanup(resource.stop)
-        client = patch.object(build.boto3, 'client', return_value=self.s3)
-        client.start()
+        client = patch.object(
+            build.boto3, 'client',
+            side_effect=lambda service: {'s3': self.s3}[service]
+        )
+        self.client = client.start()
         self.addCleanup(client.stop)
 
     def assert_clean(self):
@@ -62,6 +65,7 @@ class BuildTests(unittest.TestCase):
         build.handler({}, None)
         after = datetime.datetime.now(datetime.timezone.utc)
         self.s3.upload_file.assert_called_once()
+        self.client.assert_called_once_with('s3')
         self.assertEqual(self.s3.upload_file.call_args.args[1:], ('built', 'ips/ips.duckdb'))
         self.assert_clean()
         with duckdb.connect(self.output, read_only=True) as db:
@@ -127,6 +131,7 @@ class BuildTests(unittest.TestCase):
                     build.handler({}, None)
         self.assertIn('rejected 2 rows', logs.output[0])
         self.assertEqual(self.s3.upload_file.call_args.args[1:], ('built', 'dns/dns.duckdb'))
+        self.client.assert_called_once_with('s3')
         self.assert_clean()
         with duckdb.connect(self.output, read_only=True) as db:
             self.assertEqual(db.execute(
