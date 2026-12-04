@@ -15,7 +15,11 @@ class UpdateStackTests(unittest.TestCase):
         stack = OsintUpdate(
             app, 'Test', env=cdk.Environment(account='123456789012', region='us-east-2')
         )
-        policies = Template.from_stack(stack).find_resources('AWS::IAM::Policy')
+        template = Template.from_stack(stack)
+        policies = {
+            **template.find_resources('AWS::IAM::Policy'),
+            **template.find_resources('AWS::IAM::ManagedPolicy')
+        }
         statements = [
             statement
             for policy in policies.values()
@@ -24,7 +28,7 @@ class UpdateStackTests(unittest.TestCase):
         ]
         resources = [resource for statement in statements for resource in statement['Resource']]
         for region in ('us-east-1', 'us-east-2', 'us-west-2'):
-            for name in ('attrib', 'ips'):
+            for name in ('attrib', 'ips', 'dns'):
                 with self.subTest(region=region, name=name):
                     self.assertIn({
                         'Fn::Join': ['', [

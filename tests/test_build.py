@@ -77,6 +77,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT count(*) FROM ips').fetchone()[0], 5)
             self.assertNotEqual(build.pack_ip('1.2.3.4'), build.pack_ip('::ffff:102:304'))
             metadata = db.execute('SELECT last_updated FROM metadata').fetchall()
+            self.assertEqual(db.execute('SELECT source_count FROM metadata').fetchone()[0], 2)
             self.assertEqual(len(metadata), 1)
             timestamp = metadata[0][0]
             self.assertRegex(timestamp, r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
@@ -118,7 +119,7 @@ class BuildTests(unittest.TestCase):
     def test_dns_filters_tlds_deduplicates_and_keeps_attributions(self):
         self.feeds = {
             'one.csv': 'example.com,0,1\nexample.com,0,1\nmail.example.com,0,1\nbad.invalid,0,1\ncom,0,1\n',
-            'two.csv': 'example.com,0,2\nexample.xn--p1ai,0,2\n'
+            'two.csv': 'example.com,0,2\nexample.xn--p1ai,0,2\napi.mail.example.com,0,2\n'
         }
         with patch.dict(os.environ, {'BUILD_KIND': 'dns', 'S3_DOMAINS_BUCKET': 'domains'}):
             with patch.object(build, 'tlds', return_value={'com', 'xn--p1ai'}):
@@ -128,11 +129,29 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(self.s3.upload_file.call_args.args[1:], ('built', 'dns/dns.duckdb'))
         self.assert_clean()
         with duckdb.connect(self.output, read_only=True) as db:
+            self.assertEqual(db.execute(
+                'SELECT sub, sld, tld, id FROM dns_records ORDER BY sld, sub, tld, id'
+            ).fetchall(), [
+                ('', 'example', 'com', 1), ('', 'example', 'com', 2),
+                ('', 'example', 'xn--p1ai', 2), ('api.mail', 'example', 'com', 2),
+                ('mail', 'example', 'com', 1)
+            ])
             self.assertEqual(db.execute('SELECT domain, attrib FROM dns JOIN source USING (id) ORDER BY domain, attrib').fetchall(), [
-                ('example.com', 'first'), ('example.com', 'second'),
+                ('api.mail.example.com', 'second'), ('example.com', 'first'), ('example.com', 'second'),
                 ('example.xn--p1ai', 'second'), ('mail.example.com', 'first')
             ])
             self.assertEqual(db.execute('SELECT count(*) FROM metadata').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT source_count FROM metadata').fetchone()[0], 2)
+
+    def test_source_count_counts_csv_files_across_pages_only(self):
+        self.feeds['third.csv'] = '1.2.3.6,4,1\n'
+        self.s3.get_paginator.return_value.paginate.return_value = [
+            {'Contents': [{'Key': 'one.csv', 'Size': 50}, {'Key': 'notes.txt', 'Size': 10}]},
+            {'Contents': [{'Key': 'two.csv', 'Size': 25}, {'Key': 'third.csv', 'Size': 12}]}
+        ]
+        build.handler({}, None)
+        with duckdb.connect(self.output, read_only=True) as db:
+            self.assertEqual(db.execute('SELECT source_count FROM metadata').fetchone()[0], 3)
 
     def test_tld_fetch_failure_prevents_publication(self):
         with patch.dict(os.environ, {'BUILD_KIND': 'dns', 'S3_DOMAINS_BUCKET': 'domains'}):

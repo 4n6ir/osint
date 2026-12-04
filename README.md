@@ -25,7 +25,7 @@ Downloads OSINT indicator feeds every hour, cleans them up, and drops a CSV per 
 | `OsintLayerUsw2` | Same DuckDB layer in us-west-2, sourced from `s3://packages-usw2-lukach-io/duckdb.zip` |
 | `OsintDownload` | `download` Lambda, triggered by the queue one message at a time |
 | `OsintBuild` | Separate ARM IP and DNS build Lambdas with the DuckDB layer; EventBridge schedule `cron(5 * ? * * *)` |
-| `OsintUpdate` | ARM `update` Lambda that packages and updates `attrib` and `ips` in all three regions on invocation |
+| `OsintUpdate` | ARM `update` Lambda that packages and updates `attrib`, `ips`, and `dns` in all three regions on invocation |
 | `OsintSearch`, `OsintSearchUse1`, `OsintSearchUsw2` | Exact function names `ips`, `dns`, and `attrib` in us-east-2, us-east-1, and us-west-2, with each region's DuckDB layer |
 
 The Lambdas are Python on ARM. HTTP is done with `urllib3`, which already ships in the Lambda runtime.
@@ -44,18 +44,17 @@ Deploy the built buckets with
 Deploying `OsintS3` also uploads `code/ips.py`, `code/dns.py`, and `code/attrib.py`
 as `ips.py`, `dns.py`, and `attrib.py` at the root of the us-east-2 built bucket. Only these three code
 files are uploaded; existing database objects and other objects are not pruned.
-The `dns` code file is a Hello World placeholder.
 
 ## Search and attribution
 
 Deploy `OsintSearch`, `OsintSearchUse1`, and `OsintSearchUsw2` to create the
 `ips`, `dns`, and `attrib` Lambdas in each region. All use Python 3.14 ARM64,
 a 30-second timeout, and that region's DuckDB layer. `ips` uses 512 MiB;
-`dns` and `attrib` use 256 MiB. The `dns`
-handler returns an HTTP-compatible response with body `Hello World!`.
+`dns` uses 1 GiB and `attrib` uses 256 MiB.
 
 Deploy `OsintUpdate` in us-east-2 after deploying the built buckets and search
-stacks in all three regions. Invoke `update` manually to query all `DL#`
+stacks in all three regions. The updater uses 512 MiB of memory and a five-minute
+timeout. Invoke `update` manually to query all `DL#`
 sources, including those without a `run` field but excluding `run = no`. It
 packages the us-east-2 built bucket's `attrib.py` with an attribution snapshot
 and uploads `attrib.zip` to each built bucket before updating each `attrib`
@@ -88,7 +87,9 @@ with its own attribution list. The queried IP itself is not a neighbor;
 duplicate attribution values for an IP are shown once. Invalid IPs get an
 individual error. The response includes `requested_count` and the database
 `last_updated` timestamp; direct invocations return the object and HTTP
-invocations return it in a JSON response body.
+invocations return it in a JSON response body. Successful IP and DNS responses
+also include `source_count`: the number of CSV files read from their respective
+input bucket during the database build, not the number of matched sources.
 
 ### IP search examples
 
@@ -154,17 +155,122 @@ They are resolved at deployment time. Each account receives resource-policy
 permission for direct invocation, and API Gateway invocation is restricted
 to those accounts and the function's region. Direct callers also need an
 identity policy allowing `lambda:InvokeFunction` on the target function ARN.
-This repository does not create the HTTP API Gateway or its routes; DNS search
-logic is not implemented yet.
+This repository does not create the HTTP API Gateway or its routes.
 Existing functions named `ips`, `dns`, or `attrib` must not conflict with these stacks.
+
+## DNS search
+
+The updater also packages `dns.py`, `dns/dns.duckdb`, and `tld.json` into
+`dns.zip` and updates `dns` in us-east-1, us-east-2, and us-west-2, after the
+attribution and IP updates. It reads the TLD snapshot from DynamoDB with a
+consistent read and packages a sorted JSON array. DNS searches validate the
+input TLD locally; there is no DynamoDB or network request during a search.
+
+Exactly one domain is accepted. It must contain exactly one dot, with no
+subdomains, URLs, lists, or comma-separated inputs. ASCII/punycode labels
+are accepted; case and a trailing dot are normalized. The TLD must exist in
+the packaged IANA snapshot. This is not a public-suffix or registration check.
+The API Gateway only needs the GET `/osint/dns/{domain}` route; direct Lambda
+callers pass `{"domain":"4n6ir.com"}`. The handler also accepts an HTTP JSON
+body containing that same single field if a POST integration is retained.
+
+```bash
+curl 'https://api.lukach.io/osint/dns/4n6ir.com'
+```
+
+```python
+import json
+import os
+
+import boto3
+
+client = boto3.client('lambda', region_name='us-east-1')
+response = client.invoke(
+    FunctionName=os.environ['OSINT_DNS_FUNCTION_ARN'],
+    InvocationType='RequestResponse',
+    Payload=json.dumps({'domain': '4n6ir.com'}).encode()
+)
+payload = json.load(response['Payload'])
+if response.get('FunctionError'):
+    raise RuntimeError(payload)
+print(json.dumps(payload, indent=2))
+```
+
+Set `OSINT_DNS_FUNCTION_ARN` to the regional `dns` function ARN. The caller
+needs `lambda:InvokeFunction`, just as for IP searches. Direct responses are
+objects; HTTP responses have an indented JSON body. Invalid input returns an
+error (HTTP 400).
+
+Permutation rules follow the reference implementation:
+
+- SLD length below 5: homoglyph and transposition only; search exact SLDs.
+- Length 5: add keyboard-neighbor replacement; search substrings.
+- Length above 5: also generate omission, repetition, hyphenation, insertion,
+  addition, bitsquatting, and vowel swaps; search substrings.
+- Lowercase and deduplicate candidates, discard those shorter than 2
+  characters, and discard candidates containing the original SLD. This also
+  removes all addition candidates, matching the reference's filtering.
+
+One data query searches all unique terms. Matching ignores the final TLD:
+short names match the label immediately before it, while longer names can
+match anywhere before the final TLD, including in subdomains. The response is
+grouped without rerunning searches:
+
+- `matches.sld_exact`: bare `sld.tld` matches across TLDs, always shown in full.
+- `matches.subdomains`: `subdomain.sld.tld` matches with the exact original SLD.
+- `matches.sld_contains`: other domains containing the original SLD, excluding
+  the two sections above. These three sections do not overlap.
+- Each original-SLD section contains `count`, `matches`, and
+  `matches_omitted`. Exact-SLD matches are always displayed in full. Only the
+  subdomains and contains sections omit their lists above 42 unique domains,
+  returning the full count, an empty list, and `matches_omitted: true`.
+- `matches.permutations`: strategy names, each containing entries with a
+  `permutation`, `count`, `matches` list, and `matches_omitted`.
+- Each domain entry contains `domain` and a deduplicated `attribution` list.
+- Generated permutations matching more than 42 unique domains retain their
+  counts but omit the domain list, with `matches_omitted: true`. Exactly 42
+  domains are displayed; multiple attribution sources for one domain count once.
+- `omitted_permutation_count` reports how many distinct generated terms had
+  their domain lists omitted. `last_updated`, `source_count`, and the serving `region` describe
+  the packaged database and function.
+
+### Deploying the new metadata and DNS search
+
+1. Deploy `OsintBuild`, then run both IP and DNS builders successfully. Old
+   databases lack `source_count` and the optimized DNS layout and cannot be
+   used with the new search code.
+2. Deploy `OsintS3` to stage the search handlers and deploy `OsintUpdate` for
+   its code and the DNS/TLD permissions.
+3. Ensure the `tld` snapshot is initialized, then invoke `update` in us-east-2.
+   The updater packages all three handlers and databases across the regions.
+4. Configure the single-domain API Gateway route in the API repository.
+
+Deploy `OsintSearch`, `OsintSearchUse1`, and `OsintSearchUsw2` to apply the
+DNS memory allocation (1 GiB, with DuckDB limited to 512 MB and one thread).
+If these deployments reset function code, invoke `update` afterward to
+restore each packaged database.
+
+Both database ZIPs must fit the Lambda uncompressed size limit together with
+their DuckDB layer. This change does not deploy stacks or rebuild databases.
+With a 2026-12-04 snapshot (9,899,264 rows), the optimized layout used about
+114 MiB versus 111 MiB for the original full-domain table, down from 162 MiB
+when the SLD was duplicated inside a stored name. Each domain component is
+now stored only once. Local handler timings were 0.05 seconds for `cat.com`,
+1.88 for `4n6ir.com`, 1.84 for `example.com`, and 2.75 for `google.com`. Full-row comparison against
+the original database confirmed that no domain/source pairs were lost.
+The DNS code, database, TLD snapshot, and us-east-2 DuckDB layer together
+occupied about 175 MiB uncompressed, leaving about 75 MiB below Lambda's
+250 MiB limit. Growth can consume that headroom. These are local/snapshot
+measurements, not deployed Lambda latency or memory guarantees.
 
 ## IP database
 
 The database contains `ips(ip BLOB, id BIGINT)`, `source(id BIGINT, attrib VARCHAR)`,
-and `metadata(last_updated VARCHAR)`. The metadata table has one row with the
+and `metadata(last_updated VARCHAR, source_count BIGINT)`. The metadata table has one row with the
 UTC build completion timestamp, such as `2026-12-01T08:30:46Z`. Query it with
 `SELECT last_updated FROM metadata`. The timestamp describes when the database
-was built, not when each feed was downloaded.
+was built, not when each feed was downloaded. `source_count` counts the CSV
+files successfully read across all S3 listing pages; non-CSV objects are ignored.
 Each IP is stored as a one-byte IP version (`04` or `06`) followed by the
 4-byte IPv4 or 16-byte IPv6 address in network byte order. The version byte
 keeps IPv4 distinct from IPv4-mapped IPv6 and lets bytewise ranges stay within
@@ -217,13 +323,31 @@ bucket retains the last successful file when a build fails.
 
 ## DNS database
 
-`dns/dns.duckdb` contains `dns(domain VARCHAR, id BIGINT)`,
+`dns/dns.duckdb` contains
+`dns_records(sub VARCHAR, sld VARCHAR, tld VARCHAR, id BIGINT)`,
 `source(id BIGINT, attrib VARCHAR)`, and the same single-row
-`metadata(last_updated VARCHAR)` table as the IP database.
-Full normalized domains and subdomains are retained. Duplicate `(domain, id)`
-pairs are removed, preserving attribution from different sources. Rows are
-sorted by domain and source ID, with DuckDB's automatic compression and zone
-maps rather than additional indexes or full-text search.
+`metadata(last_updated VARCHAR, source_count BIGINT)` table as the IP database.
+`sub` contains the complete subdomain prefix, or an empty string for a bare
+domain. `sld` is the label immediately before the final `tld`. For example:
+
+| Domain | sub | sld | tld |
+| --- | --- | --- | --- |
+| `4n6ir.com` | `''` | `4n6ir` | `com` |
+| `mail.4n6ir.com` | `mail` | `4n6ir` | `com` |
+| `api.mail.4n6ir.com` | `api.mail` | `4n6ir` | `com` |
+
+These components are computed once during the build. The `dns(domain, id)`
+compatibility view reconstructs full domains, adding the subdomain and its
+separator only when `sub` is nonempty. No combined name or full domain is
+stored alongside the components.
+Duplicate `(domain, id)` pairs are removed, preserving attribution from
+different sources. Rows are sorted by SLD, subdomain, TLD, and source ID. Short-name
+queries filter the stored SLD directly so DuckDB's zone maps can skip row
+groups. Longer substring queries scan the SLD and subdomain components without
+stripping TLDs or reconstructing every input domain. Matching result domains
+are reconstructed for the response.
+All columns still use DuckDB's automatic compression; there are no additional
+indexes or full-text search.
 
 The TLD refresh Lambda fetches IANA's current list from
 `https://data.iana.org/TLD/tlds-alpha-by-domain.txt` daily at midnight UTC using
@@ -281,7 +405,7 @@ If `link` is a GitHub `releases/latest` API URL, the Lambda looks up the release
 
 - `yes`: download every hour.
 - `no`: never download. Use this to turn a source off.
-- `YYYY-MM-DD`: the last download failed on that day. The source is skipped for the rest of that day (UTC) and tried again the next day. Once a download works, `run` is set back to `yes`.
+- `YYYY-MM-DD`: the last download failed on that day, either while fetching the feed or because it contained no valid indicators. Both failures set this date in UTC and raise a Lambda error without replacing the existing S3 file. The source is skipped by subsequent scheduled downloads for the rest of that day and tried again the next day. Once a download works, `run` is set back to `yes`.
 
 ## Output format
 
@@ -314,6 +438,9 @@ example.com,0,2
 Search the `download` Lambda's CloudWatch logs for:
 
 - `FORMAT`: one line per source per run when lines didn't fit the format and were left out. It shows the `sk`, how many lines were skipped, and the first one, e.g. `FORMAT DL#firehol-level4 7762 skipped, first: 1.2.3.0/24`.
-- `Download Failed`: the feed couldn't be fetched. This is logged at ERROR level and the source is paused for the day.
+- `Download Failed`: the feed couldn't be fetched. This is logged at ERROR level, the source is paused for the day, and the exception is raised so Lambda reports the failure.
+- `FORMAT ... no valid indicators`: the feed was fetched but contained no usable indicators. The source is also paused for the day and the exception is raised.
 
-Messages that fail for any other reason are retried by SQS, and after 3 tries they go to `osint-download-dlq`.
+Failed messages are retried by SQS, including fetch and empty-feed failures,
+and after 3 tries they go to `osint-download-dlq`. The pause date affects future
+scheduled messages, not retries of an already queued message.

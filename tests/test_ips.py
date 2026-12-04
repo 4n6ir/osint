@@ -25,9 +25,9 @@ class IpsTests(unittest.TestCase):
         with duckdb.connect(str(Path(self.directory.name, 'ips.duckdb'))) as db:
             db.execute('CREATE TABLE ips (ip BLOB, id BIGINT)')
             db.execute('CREATE TABLE source (id BIGINT, attrib VARCHAR)')
-            db.execute('CREATE TABLE metadata (last_updated VARCHAR)')
+            db.execute('CREATE TABLE metadata (last_updated VARCHAR, source_count BIGINT)')
             db.execute("INSERT INTO source VALUES (1, 'one'), (2, 'two')")
-            db.execute("INSERT INTO metadata VALUES ('2026-12-01T00:00:00Z')")
+            db.execute("INSERT INTO metadata VALUES ('2026-12-01T00:00:00Z', 7)")
             rows = [
                 ('1.2.3.7', 1), ('1.2.3.8', 1),
                 ('1.2.3.20', 1), ('1.2.3.20', 1), ('1.2.3.20', 2),
@@ -43,6 +43,7 @@ class IpsTests(unittest.TestCase):
         result = ips.handler({'ips': ['1.2.3.20', '::', 'invalid', '1.2.3.20']}, None)
         self.assertEqual(result['requested_count'], 4)
         self.assertEqual(result['last_updated'], '2026-12-01T00:00:00Z')
+        self.assertEqual(result['source_count'], 7)
         self.assertEqual(result['results'][0], {
             'ip': '1.2.3.20', 'attribution': ['one', 'two'],
             'neighbors': [

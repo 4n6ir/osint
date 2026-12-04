@@ -92,6 +92,18 @@ def download(link, headers, fpath):
         response.release_conn()
 
 
+def update_run(table, item, run):
+    table.update_item(
+        Key = {
+            'pk': item['pk'],
+            'sk': item['sk']
+        },
+        UpdateExpression = 'SET #run = :run',
+        ExpressionAttributeNames = {'#run': 'run'},
+        ExpressionAttributeValues = {':run': run}
+    )
+
+
 def handler(event, context):
 
     today = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
@@ -122,16 +134,8 @@ def handler(event, context):
                 download(item['link'], headers, dpath)
             except Exception as e:
                 logger.error(f'Download Failed: {item["sk"]} {item["link"]} {e}')
-                table.update_item(
-                    Key = {
-                        'pk': item['pk'],
-                        'sk': item['sk']
-                    },
-                    UpdateExpression = 'SET #run = :run',
-                    ExpressionAttributeNames = {'#run': 'run'},
-                    ExpressionAttributeValues = {':run': today}
-                )
-                continue
+                update_run(table, item, today)
+                raise
 
             count = 0
             skipped = 0
@@ -172,6 +176,7 @@ def handler(event, context):
 
             if count == 0:
                 logger.error(f'FORMAT {item["sk"]} no valid indicators; upload cancelled')
+                update_run(table, item, today)
                 raise ValueError(f'No valid indicators: {item["sk"]}')
 
             s3.meta.client.upload_file(
@@ -183,16 +188,7 @@ def handler(event, context):
                 }
             )
 
-        if item.get('run', 'yes') != 'yes':
-            table.update_item(
-                Key = {
-                    'pk': item['pk'],
-                    'sk': item['sk']
-                },
-                UpdateExpression = 'SET #run = :run',
-                ExpressionAttributeNames = {'#run': 'run'},
-                ExpressionAttributeValues = {':run': 'yes'}
-            )
+        update_run(table, item, 'yes')
 
     return {
         'statusCode': 200,

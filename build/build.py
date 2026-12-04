@@ -190,12 +190,26 @@ def handler(event, context):
             if kind == 'ip':
                 connection.execute('CREATE TABLE built.ips AS SELECT ip, id FROM staging ORDER BY ip, id')
             else:
-                connection.execute('CREATE TABLE built.dns AS SELECT DISTINCT domain, id FROM staging ORDER BY domain, id')
-                count = connection.execute('SELECT count(*) FROM built.dns').fetchone()[0]
+                connection.execute("""
+                    CREATE TABLE built.dns_records AS
+                    SELECT DISTINCT
+                        regexp_extract(domain, '^(.*)\\.[^.]+\\.[^.]+$', 1) AS sub,
+                        split_part(domain, '.', -2) AS sld,
+                        split_part(domain, '.', -1) AS tld,
+                        id
+                    FROM staging ORDER BY sld, sub, tld, id
+                """)
+                connection.execute("""
+                    CREATE VIEW built.dns AS
+                    SELECT CASE WHEN sub = '' THEN sld ELSE sub || '.' || sld END
+                           || '.' || tld AS domain, id
+                    FROM dns_records
+                """)
+                count = connection.execute('SELECT count(*) FROM built.dns_records').fetchone()[0]
             connection.execute('CREATE TABLE built.source AS SELECT id, attrib FROM source ORDER BY id')
             connection.execute(
-                'CREATE TABLE built.metadata AS SELECT ?::VARCHAR AS last_updated',
-                [datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')]
+                'CREATE TABLE built.metadata AS SELECT ?::VARCHAR AS last_updated, ?::BIGINT AS source_count',
+                [datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), files]
             )
             connection.execute('CHECKPOINT built')
             connection.execute('DETACH built')

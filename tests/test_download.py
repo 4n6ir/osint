@@ -1,5 +1,7 @@
+import datetime
 import json
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
@@ -101,6 +103,63 @@ class DownloadTests(unittest.TestCase):
                 with self.assertLogs(level='ERROR'), self.assertRaisesRegex(ValueError, 'No valid indicators'):
                     download.handler({'Records': [{'body': json.dumps(item)}]}, None)
         resources.meta.client.upload_file.assert_not_called()
+        resources.Table.return_value.update_item.assert_called_once_with(
+            Key={'pk': 'DL#', 'sk': 'DL#test'},
+            UpdateExpression='SET #run = :run',
+            ExpressionAttributeNames={'#run': 'run'},
+            ExpressionAttributeValues={':run': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}
+        )
+
+    def test_fetch_failures_pause_raise_and_clean_partial_download(self):
+        item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'link': 'https://feed.example'}
+        for error in (Exception('HTTP Status Code: 503'), download.urllib3.exceptions.ReadTimeoutError(None, item['link'], 'timed out')):
+            with self.subTest(error=str(error)):
+                resources = Mock()
+                paths = []
+
+                def fetch(link, headers, path):
+                    paths.append(Path(path))
+                    paths[-1].write_text('partial download')
+                    raise error
+
+                with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
+                    with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=fetch):
+                        with self.assertLogs(level='ERROR') as logs, self.assertRaises(type(error)) as raised:
+                            download.handler({'Records': [{'body': json.dumps(item)}]}, None)
+                self.assertIs(raised.exception, error)
+                self.assertIn('Download Failed: DL#test', logs.output[0])
+                resources.Table.return_value.update_item.assert_called_once_with(
+                    Key={'pk': 'DL#', 'sk': 'DL#test'},
+                    UpdateExpression='SET #run = :run',
+                    ExpressionAttributeNames={'#run': 'run'},
+                    ExpressionAttributeValues={':run': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}
+                )
+                resources.meta.client.upload_file.assert_not_called()
+                self.assertFalse(paths[0].parent.exists())
+
+    def test_successful_retry_clears_pause_after_upload(self):
+        # A queued retry retains run=yes even after a failure pauses the table item.
+        item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'run': 'yes', 'link': 'https://feed.example'}
+        resources = Mock()
+
+        def fetch(link, headers, path):
+            Path(path).write_text('example.com\n')
+
+        def upload(*args, **kwargs):
+            resources.Table.return_value.update_item.assert_not_called()
+
+        resources.meta.client.upload_file.side_effect = upload
+        with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
+            with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=fetch):
+                result = download.handler({'Records': [{'body': json.dumps(item)}]}, None)
+        self.assertEqual(result['statusCode'], 200)
+        resources.meta.client.upload_file.assert_called_once()
+        resources.Table.return_value.update_item.assert_called_once_with(
+            Key={'pk': 'DL#', 'sk': 'DL#test'},
+            UpdateExpression='SET #run = :run',
+            ExpressionAttributeNames={'#run': 'run'},
+            ExpressionAttributeValues={':run': 'yes'}
+        )
 
 
 if __name__ == '__main__':

@@ -78,21 +78,30 @@ def handler(event, context):
 
     deploy('attrib', payload, expected_hash, account)
 
-    with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX) as directory:
-        source_path = os.path.join(directory, 'ips.py')
-        database_path = os.path.join(directory, 'ips.duckdb')
-        package_path = os.path.join(directory, 'ips.zip')
-        s3.download_file(source_bucket, 'ips.py', source_path)
-        s3.download_file(source_bucket, 'ips/ips.duckdb', database_path)
-        if os.path.getsize(source_path) + os.path.getsize(database_path) > MAX_UNZIPPED_BYTES:
-            raise ValueError('IP package exceeds Lambda uncompressed size limit')
-        with zipfile.ZipFile(package_path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.write(source_path, 'ips.py')
-            archive.write(database_path, 'ips.duckdb')
-        digest = hashlib.sha256()
-        with open(package_path, 'rb') as package_file:
-            for chunk in iter(lambda: package_file.read(1024 * 1024), b''):
-                digest.update(chunk)
-        deploy('ips', package_path, base64.b64encode(digest.digest()).decode('ascii'), account)
+    tld_table = boto3.resource('dynamodb').Table(os.environ['TLD_TABLE'])
+    snapshot = tld_table.get_item(Key={'pk': 'TLD#', 'sk': 'TLD#'}, ConsistentRead=True).get('Item')
+    if snapshot is None or not isinstance(snapshot.get('tlds'), set) or 'com' not in snapshot['tlds']:
+        raise ValueError('TLD snapshot is missing or invalid; run the TLD refresh Lambda')
+    for name in ('ips', 'dns'):
+        with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX) as directory:
+            source_path = os.path.join(directory, f'{name}.py')
+            database_path = os.path.join(directory, f'{name}.duckdb')
+            package_path = os.path.join(directory, f'{name}.zip')
+            s3.download_file(source_bucket, f'{name}.py', source_path)
+            s3.download_file(source_bucket, f'{name}/{name}.duckdb', database_path)
+            tld_json = json.dumps(sorted(snapshot['tlds']), indent=2).encode('utf-8')
+            size = os.path.getsize(source_path) + os.path.getsize(database_path)
+            if size + (len(tld_json) if name == 'dns' else 0) > MAX_UNZIPPED_BYTES:
+                raise ValueError(f'{name} package exceeds Lambda uncompressed size limit')
+            with zipfile.ZipFile(package_path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.write(source_path, f'{name}.py')
+                archive.write(database_path, f'{name}.duckdb')
+                if name == 'dns':
+                    archive.writestr('tld.json', tld_json)
+            digest = hashlib.sha256()
+            with open(package_path, 'rb') as package_file:
+                for chunk in iter(lambda: package_file.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            deploy(name, package_path, base64.b64encode(digest.digest()).decode('ascii'), account)
 
-    return {'statusCode': 200, 'body': json.dumps('Updated attribution and IP search in all regions')}
+    return {'statusCode': 200, 'body': json.dumps('Updated attribution, IP and DNS search in all regions')}

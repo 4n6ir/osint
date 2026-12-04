@@ -82,7 +82,7 @@ def _lookup(event, body, context):
     results = []
     cache = {}
     with duckdb.connect(str(Path(__file__).parent / 'ips.duckdb'), read_only=True) as db:
-        updated = db.execute('SELECT last_updated FROM metadata').fetchone()[0]
+        updated, source_count = db.execute('SELECT last_updated, source_count FROM metadata').fetchone()
         for value in values:
             if context is not None and context.get_remaining_time_in_millis() < 1500:
                 return 503, {'error': 'Insufficient processing time remaining. Reduce batch size and retry.'}
@@ -114,7 +114,8 @@ def _lookup(event, body, context):
                     'neighbors': [{'ip': ip, 'attribution': attrib} for ip, attrib in matches.items()]
                 }
             results.append(cache[text])
-    payload = {'results': results, 'requested_count': len(values), 'last_updated': updated}
+    payload = {'results': results, 'requested_count': len(values),
+               'last_updated': updated, 'source_count': source_count}
     if os.environ.get('AWS_REGION'):
         payload['region'] = os.environ['AWS_REGION']
     return 200, payload
