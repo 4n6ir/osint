@@ -63,7 +63,8 @@ files are uploaded; existing database objects and other objects are not pruned.
 
 [The deployment workflow](.github/workflows/osint.yaml) runs on pushes to `main`
 or through `workflow_dispatch`. It uses the CodeBuild-hosted runner label
-`codebuild-osint-${{ github.run_id }}-${{ github.run_attempt }}`. Configure
+`codebuild-osint-${{ github.run_id }}-${{ github.run_attempt }}` with the
+Ubuntu 7.0 image so `setup-python` can install Python 3.14. Configure
 the `osint` CodeBuild project for GitHub Actions runner jobs and add the
 repository secret `ROLE` with the deployment OIDC role ARN. CodeBuild setup is
 external to these stacks. The three DuckDB layer ZIPs, CDK bootstraps, TLD
