@@ -75,7 +75,7 @@ def download(link, headers, fpath):
         release_response = http.request('GET', link, headers=headers, timeout=60)
         print(f'HTTP Status Code: {release_response.status}')
         if release_response.status != 200:
-            raise Exception(f'GitHub Release HTTP Status Code: {release_response.status}')
+            raise urllib3.exceptions.HTTPError(f'GitHub Release HTTP Status Code: {release_response.status}')
         release_json = json.loads(release_response.data)
         link = release_json['assets'][0]['browser_download_url']
 
@@ -84,7 +84,7 @@ def download(link, headers, fpath):
     try:
         print(f'HTTP Status Code: {response.status}')
         if response.status != 200:
-            raise Exception(f'HTTP Status Code: {response.status}')
+            raise urllib3.exceptions.HTTPError(f'HTTP Status Code: {response.status}')
         with open(fpath, 'wb') as f:
             for chunk in response.stream(1024 * 1024):
                 f.write(chunk)
@@ -132,10 +132,10 @@ def handler(event, context):
 
             try:
                 download(item['link'], headers, dpath)
-            except Exception as e:
+            except urllib3.exceptions.HTTPError as e:
                 logger.warning(f'Download Failed: {item["sk"]} {item["link"]} {e}')
                 update_run(table, item, today)
-                raise
+                continue
 
             count = 0
             skipped = 0

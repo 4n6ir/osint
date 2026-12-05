@@ -450,7 +450,7 @@ If `link` is a GitHub `releases/latest` API URL, the Lambda looks up the release
 
 - `yes`: download every hour.
 - `no`: never download. Use this to turn a source off.
-- `YYYY-MM-DD`: the last download failed on that day, either while fetching the feed or because it contained no valid indicators. Both failures set this date in UTC and raise a Lambda error without replacing the existing S3 file. The source is skipped by subsequent scheduled downloads for the rest of that day and tried again the next day. Once a download works, `run` is set back to `yes`.
+- `YYYY-MM-DD`: the last download failed on that day, either because of an HTTP error or because it contained no valid indicators. Both failures set this date in UTC without replacing the existing S3 file. The source is skipped by subsequent scheduled downloads for the rest of that day and tried again the next day. Once a download works, `run` is set back to `yes`.
 
 ## Output format
 
@@ -483,9 +483,9 @@ example.com,0,2
 Search the `download` Lambda's CloudWatch logs for:
 
 - `FORMAT`: one line per source per run when lines didn't fit the format and were left out. It shows the `sk`, how many lines were skipped, and the first one, e.g. `FORMAT DL#firehol-level4 7762 skipped, first: 1.2.3.0/24`.
-- `Download Failed`: the feed couldn't be fetched. This is logged at ERROR level, the source is paused for the day, and the exception is raised so Lambda reports the failure.
+- `Download Failed`: an HTTP request failed. This is logged as a warning, and the source is paused for the day without an SQS retry.
 - `FORMAT ... no valid indicators`: the feed was fetched but contained no usable indicators. The source is also paused for the day and the exception is raised.
 
-Failed messages are retried by SQS, including fetch and empty-feed failures,
-and after 3 tries they go to `osint-download-dlq`. The pause date affects future
+Other failed messages, including empty-feed failures, are retried by SQS and
+after 3 tries go to `osint-download-dlq`. The pause date affects future
 scheduled messages, not retries of an already queued message.
