@@ -133,7 +133,7 @@ def handler(event, context):
             try:
                 download(item['link'], headers, dpath)
             except Exception as e:
-                logger.error(f'Download Failed: {item["sk"]} {item["link"]} {e}')
+                logger.warning(f'Download Failed: {item["sk"]} {item["link"]} {e}')
                 update_run(table, item, today)
                 raise
 
@@ -175,7 +175,7 @@ def handler(event, context):
             print(f'{count} Indicators: {fname}')
 
             if count == 0:
-                logger.error(f'FORMAT {item["sk"]} no valid indicators; upload cancelled')
+                logger.warning(f'FORMAT {item["sk"]} no valid indicators; upload cancelled')
                 update_run(table, item, today)
                 raise ValueError(f'No valid indicators: {item["sk"]}')
 

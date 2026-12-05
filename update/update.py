@@ -47,19 +47,24 @@ def handler(event, context):
     table = boto3.resource('dynamodb').Table(os.environ['DYNAMODB_TABLE'])
     addresses = []
     domains = []
+    status_order = {'error': 0, 'off': 1, 'on': 2}
     args = {'KeyConditionExpression': Key('pk').eq('DL#')}
     while True:
         response = table.query(**args)
         for item in response['Items']:
-            if item.get('run') == 'no':
-                continue
+            run = item.get('run')
+            status = 'on' if run == 'yes' else 'off' if run == 'no' else 'error'
+            source = {'attrib': item['attrib'], 'status': status}
             if item['kind'] == 'ip':
-                addresses.append(item['attrib'])
+                addresses.append(source)
             elif item['kind'] == 'dns':
-                domains.append(item['attrib'])
+                domains.append(source)
         if 'LastEvaluatedKey' not in response:
             break
         args['ExclusiveStartKey'] = response['LastEvaluatedKey']
+
+    for sources in (addresses, domains):
+        sources.sort(key=lambda source: (status_order[source['status']], source['attrib'].lower()))
 
     attribution = {'attribution': {
         'addresses': {'count': len(addresses), 'sources': addresses},

@@ -94,7 +94,7 @@ a 30-second timeout, and that region's DuckDB layer. `ips` uses 512 MiB;
 Deploy `OsintUpdate` in us-east-2 after deploying the built buckets and search
 stacks in all three regions. The updater uses 512 MiB of memory and a five-minute
 timeout. Invoke `update` manually to query all `DL#`
-sources, including those without a `run` field but excluding `run = no`. It
+sources, including those without a `run` field and those with `run = no`. It
 packages the us-east-2 built bucket's `attrib.py` with an attribution snapshot
 and uploads `attrib.zip` to each built bucket before updating each `attrib`
 function. The updater waits for each update and verifies its code hash. Invoke
@@ -188,7 +188,11 @@ duration, memory, and response size as the database and request mix change.
 
 The `attrib` response body is indented JSON with an `attribution` object.
 Its `addresses` and `domains` objects each contain a `count` of source rows
-and a `sources` array of attribution values. Duplicate values count separately.
+and a `sources` array of source objects with `attrib` followed by `status`.
+`status` is `on` for `run = yes`, `off` for `run = no`, and `error` for any
+other value, including dates or a missing field. Sources are ordered by status
+(`error`, `off`, then `on`) and alphabetically by `attrib` within each status.
+Duplicate source rows count separately.
 
 Each region must contain the SSM String parameters `/account/api`,
 `/account/beta`, and `/account/agent`, with the allowed 12-digit account IDs.
