@@ -132,14 +132,14 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(result['body'], json.dumps({
             'attribution': {
                 'addresses': {'count': 4, 'sources': [
-                    {'attrib': 'ip-one', 'status': 'error'},
-                    {'attrib': 'ip-two', 'status': 'error'},
-                    {'attrib': 'disabled', 'status': 'off'},
-                    {'attrib': 'ip-one', 'status': 'on'}
+                    {'source': 'ip-one', 'status': 'error'},
+                    {'source': 'ip-two', 'status': 'error'},
+                    {'source': 'disabled', 'status': 'off'},
+                    {'source': 'ip-one', 'status': 'on'}
                 ]},
                 'domains': {'count': 2, 'sources': [
-                    {'attrib': 'dns-one', 'status': 'error'},
-                    {'attrib': 'dns-two', 'status': 'on'}
+                    {'source': 'dns-one', 'status': 'error'},
+                    {'source': 'dns-two', 'status': 'on'}
                 ]}
             }
         }, indent=2))

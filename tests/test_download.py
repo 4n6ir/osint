@@ -100,7 +100,7 @@ class DownloadTests(unittest.TestCase):
 
         with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
             with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=fetch):
-                with self.assertLogs(level='ERROR'), self.assertRaisesRegex(ValueError, 'No valid indicators'):
+                with self.assertLogs(level='WARNING'), self.assertRaisesRegex(ValueError, 'No valid indicators'):
                     download.handler({'Records': [{'body': json.dumps(item)}]}, None)
         resources.meta.client.upload_file.assert_not_called()
         resources.Table.return_value.update_item.assert_called_once_with(
@@ -124,7 +124,7 @@ class DownloadTests(unittest.TestCase):
 
                 with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
                     with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=fetch):
-                        with self.assertLogs(level='ERROR') as logs, self.assertRaises(type(error)) as raised:
+                        with self.assertLogs(level='WARNING') as logs, self.assertRaises(type(error)) as raised:
                             download.handler({'Records': [{'body': json.dumps(item)}]}, None)
                 self.assertIs(raised.exception, error)
                 self.assertIn('Download Failed: DL#test', logs.output[0])

@@ -188,10 +188,10 @@ duration, memory, and response size as the database and request mix change.
 
 The `attrib` response body is indented JSON with an `attribution` object.
 Its `addresses` and `domains` objects each contain a `count` of source rows
-and a `sources` array of source objects with `attrib` followed by `status`.
+and a `sources` array of source objects with `source` followed by `status`.
 `status` is `on` for `run = yes`, `off` for `run = no`, and `error` for any
 other value, including dates or a missing field. Sources are ordered by status
-(`error`, `off`, then `on`) and alphabetically by `attrib` within each status.
+(`error`, `off`, then `on`) and alphabetically by `source` within each status.
 Duplicate source rows count separately.
 
 Each region must contain the SSM String parameters `/account/api`,

@@ -54,7 +54,7 @@ def handler(event, context):
         for item in response['Items']:
             run = item.get('run')
             status = 'on' if run == 'yes' else 'off' if run == 'no' else 'error'
-            source = {'attrib': item['attrib'], 'status': status}
+            source = {'source': item['attrib'], 'status': status}
             if item['kind'] == 'ip':
                 addresses.append(source)
             elif item['kind'] == 'dns':
@@ -64,7 +64,7 @@ def handler(event, context):
         args['ExclusiveStartKey'] = response['LastEvaluatedKey']
 
     for sources in (addresses, domains):
-        sources.sort(key=lambda source: (status_order[source['status']], source['attrib'].lower()))
+        sources.sort(key=lambda source: (status_order[source['status']], source['source'].lower()))
 
     attribution = {'attribution': {
         'addresses': {'count': len(addresses), 'sources': addresses},
