@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -100,8 +101,11 @@ class DownloadTests(unittest.TestCase):
 
         with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
             with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=fetch):
-                with self.assertLogs(level='WARNING'), self.assertRaisesRegex(ValueError, 'No valid indicators'):
-                    download.handler({'Records': [{'body': json.dumps(item)}]}, None)
+                with self.assertLogs(level='WARNING') as logs:
+                    result = download.handler({'Records': [{'body': json.dumps(item)}]}, None)
+        self.assertEqual(result['statusCode'], 200)
+        self.assertIn('FORMAT DL#test no valid indicators; upload cancelled', logs.output[-1])
+        self.assertTrue(all(record.levelno == download.logging.WARNING for record in logs.records))
         resources.meta.client.upload_file.assert_not_called()
         resources.Table.return_value.update_item.assert_called_once_with(
             Key={'pk': 'DL#', 'sk': 'DL#test'},
@@ -120,6 +124,56 @@ class DownloadTests(unittest.TestCase):
                 with patch.object(download.http, 'request', return_value=response):
                     with self.assertRaisesRegex(download.urllib3.exceptions.HTTPError, message):
                         download.download(link, {}, 'unused')
+
+    def test_invalid_github_metadata_warns_and_pauses(self):
+        item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'link': 'https://api.github.com/repos/example/feed/releases/latest'}
+        payloads = (
+            b'not JSON', b'\xff', b'null', b'[]', b'{}',
+            b'{"assets": null}', b'{"assets": {}}', b'{"assets": []}',
+            b'{"assets": [null]}', b'{"assets": [{}]}',
+            b'{"assets": [{"browser_download_url": 123}]}',
+            b'{"assets": [{"browser_download_url": ""}]}',
+            b'{"assets": [{"browser_download_url": "file:///tmp/feed"}]}',
+            b'{"assets": [{"browser_download_url": "https://[broken/"}]}',
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                resources = Mock()
+                response = Mock(status=200, data=payload)
+                with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
+                    with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download.http, 'request', return_value=response) as request:
+                        with self.assertLogs(level='WARNING') as logs:
+                            result = download.handler({'Records': [{'body': json.dumps(item)}]}, None)
+                self.assertEqual(result['statusCode'], 200)
+                self.assertIn('Download Failed: DL#test', logs.output[0])
+                self.assertIn('GitHub Release:', logs.output[0])
+                request.assert_called_once()
+                resources.meta.client.upload_file.assert_not_called()
+                resources.Table.return_value.update_item.assert_called_once_with(
+                    Key={'pk': 'DL#', 'sk': 'DL#test'},
+                    UpdateExpression='SET #run = :run',
+                    ExpressionAttributeNames={'#run': 'run'},
+                    ExpressionAttributeValues={':run': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')}
+                )
+
+    def test_github_release_downloads_first_asset(self):
+        link = 'https://api.github.com/repos/example/feed/releases/latest'
+        asset_link = 'https://github.com/example/feed/releases/download/v1/feed.txt'
+        metadata = Mock(status=200, data=json.dumps({'assets': [
+            {'browser_download_url': asset_link},
+            {'browser_download_url': 'https://github.com/example/other.txt'},
+        ]}).encode())
+        response = Mock(status=200)
+        response.stream.return_value = [b'example.com\n']
+        headers = {'User-Agent': 'OSINT'}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / 'feed'
+            with patch.object(download.http, 'request', side_effect=[metadata, response]) as request:
+                download.download(link, headers, path)
+            self.assertEqual(path.read_bytes(), b'example.com\n')
+        self.assertEqual(request.call_args.args, ('GET', asset_link))
+        self.assertEqual(request.call_args.kwargs['headers'], headers)
+        response.release_conn.assert_called_once()
 
     def test_fetch_failures_pause_skip_and_clean_partial_download(self):
         item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'link': 'https://feed.example'}
@@ -151,20 +205,25 @@ class DownloadTests(unittest.TestCase):
     def test_failed_feed_does_not_stop_remaining_records(self):
         failed = {'pk': 'DL#', 'sk': 'DL#failed', 'fname': 'failed', 'id': 1, 'kind': 'dns', 'link': 'https://failed.example'}
         good = {'pk': 'DL#', 'sk': 'DL#good', 'fname': 'good', 'id': 2, 'kind': 'dns', 'link': 'https://good.example'}
-        resources = Mock()
+        for failure in ('http', 'empty'):
+            with self.subTest(failure=failure):
+                resources = Mock()
 
-        def fetch(link, headers, path):
-            if link == failed['link']:
-                raise download.urllib3.exceptions.HTTPError('HTTP Status Code: 503')
-            Path(path).write_text('example.com\n')
+                def fetch(link, headers, path):
+                    if link == failed['link']:
+                        if failure == 'http':
+                            raise download.urllib3.exceptions.HTTPError('HTTP Status Code: 503')
+                        Path(path).write_text('# Feed discontinued\n\n')
+                    else:
+                        Path(path).write_text('example.com\n')
 
-        with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
-            with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=fetch):
-                with self.assertLogs(level='WARNING'):
-                    download.handler({'Records': [{'body': json.dumps(failed)}, {'body': json.dumps(good)}]}, None)
-        resources.meta.client.upload_file.assert_called_once()
-        self.assertEqual(resources.meta.client.upload_file.call_args.args[2], 'good.csv')
-        self.assertEqual(resources.Table.return_value.update_item.call_count, 2)
+                with patch.dict(os.environ, {'GITHUB_URL': 'https://github.com/jblukach/osint', 'DYNAMODB_TABLE': 'source', 'S3_DOMAINS_BUCKET': 'domains'}):
+                    with patch.object(download.boto3, 'resource', return_value=resources), patch.object(download, 'download', side_effect=fetch):
+                        with self.assertLogs(level='WARNING'):
+                            download.handler({'Records': [{'body': json.dumps(failed)}, {'body': json.dumps(good)}]}, None)
+                resources.meta.client.upload_file.assert_called_once()
+                self.assertEqual(resources.meta.client.upload_file.call_args.args[2], 'good.csv')
+                self.assertEqual(resources.Table.return_value.update_item.call_count, 2)
 
     def test_pause_failure_is_not_skipped(self):
         item = {'pk': 'DL#', 'sk': 'DL#test', 'fname': 'test', 'id': 33, 'kind': 'dns', 'link': 'https://feed.example'}

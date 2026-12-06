@@ -76,8 +76,22 @@ def download(link, headers, fpath):
         print(f'HTTP Status Code: {release_response.status}')
         if release_response.status != 200:
             raise urllib3.exceptions.HTTPError(f'GitHub Release HTTP Status Code: {release_response.status}')
-        release_json = json.loads(release_response.data)
-        link = release_json['assets'][0]['browser_download_url']
+        try:
+            release_json = json.loads(release_response.data)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise urllib3.exceptions.HTTPError('GitHub Release: invalid JSON metadata') from e
+        assets = release_json.get('assets') if isinstance(release_json, dict) else None
+        if not isinstance(assets, list) or not assets or not isinstance(assets[0], dict):
+            raise urllib3.exceptions.HTTPError('GitHub Release: missing first download asset')
+        link = assets[0].get('browser_download_url')
+        if not isinstance(link, str):
+            raise urllib3.exceptions.HTTPError('GitHub Release: missing asset download URL')
+        try:
+            asset_url = urlsplit(link)
+            if asset_url.scheme not in ('http', 'https') or not asset_url.hostname:
+                raise ValueError('Expected an HTTP(S) URL with a hostname')
+        except ValueError as e:
+            raise urllib3.exceptions.HTTPError('GitHub Release: invalid asset download URL') from e
 
     response = http.request('GET', link, headers=headers, timeout=urllib3.Timeout(connect=10, read=120), preload_content=False)
 
@@ -177,7 +191,7 @@ def handler(event, context):
             if count == 0:
                 logger.warning(f'FORMAT {item["sk"]} no valid indicators; upload cancelled')
                 update_run(table, item, today)
-                raise ValueError(f'No valid indicators: {item["sk"]}')
+                continue
 
             s3.meta.client.upload_file(
                 fpath,
